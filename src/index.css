@@ -1,0 +1,82 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+}
+
+html {
+  color-scheme: light;
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+html.dark {
+  color-scheme: dark;
+  background-color: #0f1115;
+  color: #e6edf3;
+}
+
+/* Ensure tldraw fills its split pane cleanly without breaking z-index hierarchy */
+.whiteboard-host {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  isolation: isolate;
+}
+
+.whiteboard-host .tl-container {
+  width: 100%;
+  height: 100%;
+}
+
+/* Hide tldraw watermark badge as requested */
+.whiteboard-host .tl-watermark_SEE-LICENSE,
+.whiteboard-host [title="made with tldraw"] {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Custom slim scrollbars adapting to light/dark themes */
+.terminal-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.terminal-scroll::-webkit-scrollbar-track {
+  background: #f8fafc;
+}
+
+.terminal-scroll::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+
+.terminal-scroll::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.dark .terminal-scroll::-webkit-scrollbar-track {
+  background: #111318;
+}
+
+.dark .terminal-scroll::-webkit-scrollbar-thumb {
+  background: #2b313c;
+}
+
+.dark .terminal-scroll::-webkit-scrollbar-thumb:hover {
+  background: #3d4656;
+}

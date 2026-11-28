@@ -1,0 +1,358 @@
+import crypto from 'node:crypto';
+import type { Server as HttpServer } from 'node:http';
+import { Server as SocketIOServer } from 'socket.io';
+import {
+  isValidRoomId,
+  isValidTheme,
+  type BoardCursorBroadcast,
+  type BoardRecordsDiff,
+  type EditorCursorBroadcast,
+  type ExecutionFinishedPayload,
+  type ExecutionStartedPayload,
+  type RoomUsersPayload,
+  type TerminalEntry,
+  type TerminalOutputPayload,
+  type ThemeChangePayload,
+} from '../shared/protocol';
+import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner';
+import { RoomStore } from './roomStore';
+
+export function attachSocketServer(httpServer: HttpServer, allowedOrigins: string[] | boolean) {
+  const io = new SocketIOServer(httpServer, {
+    cors: {
+      origin: allowedOrigins,
+      methods: ['GET', 'POST'],
+    },
+    maxHttpBufferSize: 10 * 1024 * 1024, // 10 MB to support drag-and-drop images on tldraw
+  });
+
+  const store = new RoomStore();
+
+  const cleanupInterval = setInterval(() => {
+    store.pruneIdleRooms();
+  }, 30 * 60 * 1000);
+  cleanupInterval.unref();
+
+  io.on('connection', (socket) => {
+    let currentRoomId: string | null = null;
+
+    const broadcastUsers = (roomId: string) => {
+      const room = store.getRoom(roomId);
+      if (!room) return;
+      const usersPayload: RoomUsersPayload = {
+        roomId,
+        participantCount: room.participants.size,
+        participants: store.getParticipantsList(room),
+      };
+      io.to(roomId).emit('room-users', usersPayload);
+    };
+
+    const leaveCurrentRoom = () => {
+      if (!currentRoomId) return;
+      const roomId = currentRoomId;
+      socket.leave(roomId);
+      const room = store.removeParticipant(roomId, socket.id);
+      if (room) {
+        io.to(roomId).emit('user-left', { roomId, socketId: socket.id });
+        broadcastUsers(roomId);
+      }
+      currentRoomId = null;
+    };
+
+    socket.on('join-room', (rawPayload: unknown) => {
+      let rawRoomId: unknown = rawPayload;
+      let userId: string | undefined;
+      let preferredName: string | null | undefined;
+
+      if (rawPayload && typeof rawPayload === 'object') {
+        const obj = rawPayload as { roomId?: unknown; userId?: unknown; name?: unknown };
+        rawRoomId = obj.roomId;
+        if (typeof obj.userId === 'string') userId = obj.userId;
+        if (typeof obj.name === 'string') preferredName = obj.name;
+      }
+
+      if (!isValidRoomId(rawRoomId)) {
+        socket.emit('room-error', { message: 'Некорректный идентификатор комнаты.' });
+        return;
+      }
+
+      if (currentRoomId && currentRoomId !== rawRoomId) {
+        leaveCurrentRoom();
+      }
+
+      currentRoomId = rawRoomId;
+      socket.join(rawRoomId);
+      const { room, participant } = store.addParticipant(
+        rawRoomId,
+        socket.id,
+        userId,
+        preferredName
+      );
+
+      // Send full authoritative room state to the newly joined participant
+      socket.emit('room-state', store.serializeRoomState(room, participant));
+
+      // Notify everyone in the room of updated participant list
+      broadcastUsers(rawRoomId);
+    });
+
+    socket.on('update-user-name', (payload: unknown) => {
+      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      const { name } = payload as { name?: unknown };
+      const updated = store.updateParticipantName(currentRoomId, socket.id, name);
+      if (!updated) return;
+
+      broadcastUsers(currentRoomId);
+
+      // Re-broadcast latest board cursor so peers immediately see the renamed label
+      if (updated.boardCursor) {
+        const cursorBroadcast: BoardCursorBroadcast = {
+          roomId: currentRoomId,
+          socketId: updated.socketId,
+          userId: updated.userId,
+          name: updated.name,
+          color: updated.color,
+          cursor: updated.boardCursor,
+        };
+        socket.to(currentRoomId).emit('board-cursor', cursorBroadcast);
+      }
+    });
+
+    socket.on('theme-change', (payload: unknown) => {
+      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      const { theme } = payload as { theme?: unknown };
+      if (!isValidTheme(theme)) return;
+
+      const updatedTheme = store.updateTheme(currentRoomId, theme);
+      const themeBroadcast: ThemeChangePayload = {
+        roomId: currentRoomId,
+        theme: updatedTheme,
+      };
+      io.to(currentRoomId).emit('theme-change', themeBroadcast);
+    });
+
+    socket.on('board-cursor', (payload: unknown) => {
+      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      const { x, y, pageId, visible } = payload as {
+        x?: unknown;
+        y?: unknown;
+        pageId?: unknown;
+        visible?: unknown;
+      };
+
+      if (
+        typeof x !== 'number' ||
+        !Number.isFinite(x) ||
+        typeof y !== 'number' ||
+        !Number.isFinite(y)
+      ) {
+        return;
+      }
+
+      const cursor = {
+        x,
+        y,
+        pageId: typeof pageId === 'string' && pageId.length <= 64 ? pageId : 'page:page',
+        visible: visible !== false,
+        lastActivityTimestamp: Date.now(),
+      };
+
+      const participant = store.updateBoardCursor(currentRoomId, socket.id, cursor);
+      if (!participant) return;
+
+      const broadcast: BoardCursorBroadcast = {
+        roomId: currentRoomId,
+        socketId: participant.socketId,
+        userId: participant.userId,
+        name: participant.name,
+        color: participant.color,
+        cursor,
+      };
+      if (cursor.visible) {
+        socket.volatile.to(currentRoomId).emit('board-cursor', broadcast);
+      } else {
+        socket.to(currentRoomId).emit('board-cursor', broadcast);
+      }
+    });
+
+    socket.on('editor-cursor', (payload: unknown) => {
+      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      const { lineNumber, column, cleared } = payload as {
+        lineNumber?: unknown;
+        column?: unknown;
+        cleared?: unknown;
+      };
+
+      let nextCursor = null;
+      if (!cleared) {
+        if (
+          typeof lineNumber !== 'number' ||
+          !Number.isInteger(lineNumber) ||
+          lineNumber < 1 ||
+          typeof column !== 'number' ||
+          !Number.isInteger(column) ||
+          column < 1
+        ) {
+          return;
+        }
+        nextCursor = { lineNumber, column };
+      }
+
+      const participant = store.updateEditorCursor(currentRoomId, socket.id, nextCursor);
+      if (!participant) return;
+
+      const broadcast: EditorCursorBroadcast = {
+        roomId: currentRoomId,
+        socketId: participant.socketId,
+        userId: participant.userId,
+        name: participant.name,
+        color: participant.color,
+        cursor: nextCursor,
+      };
+      socket.to(currentRoomId).emit('editor-cursor', broadcast);
+    });
+
+    socket.on('code-change', (payload: unknown) => {
+      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      const { code } = payload as { code?: unknown };
+      if (typeof code !== 'string') return;
+      if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) return;
+
+      store.updateCode(currentRoomId, code);
+      socket.to(currentRoomId).emit('code-change', {
+        roomId: currentRoomId,
+        code,
+        senderId: socket.id,
+      });
+    });
+
+    socket.on('board-change', (payload: unknown) => {
+      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      const { changes } = payload as { changes?: unknown };
+      if (!changes || typeof changes !== 'object') return;
+
+      const diff = changes as BoardRecordsDiff;
+      store.applyBoardDiff(currentRoomId, diff);
+
+      socket.to(currentRoomId).emit('board-change', {
+        roomId: currentRoomId,
+        changes: diff,
+        senderId: socket.id,
+      });
+    });
+
+    socket.on('clear-terminal', () => {
+      if (!currentRoomId) return;
+      store.clearTerminal(currentRoomId);
+      io.to(currentRoomId).emit('clear-terminal', { roomId: currentRoomId });
+    });
+
+    socket.on('stop-code', () => {
+      if (!currentRoomId) return;
+      const room = store.getRoom(currentRoomId);
+      if (room?.activeRun) {
+        room.activeRun.cancel();
+      }
+    });
+
+    socket.on('run-code', (payload: unknown) => {
+      if (!currentRoomId) return;
+      const roomId = currentRoomId;
+      const room = store.getOrCreateRoom(roomId);
+
+      if (room.isRunning) {
+        return;
+      }
+
+      const rawCode =
+        payload && typeof payload === 'object' && typeof (payload as { code?: unknown }).code === 'string'
+          ? (payload as { code: string }).code
+          : room.code;
+
+      if (Buffer.byteLength(rawCode, 'utf8') > MAX_CODE_BYTES) {
+        const errEntry: TerminalEntry = {
+          id: crypto.randomUUID(),
+          stream: 'system',
+          text: 'Ошибка: размер кода превышает 100 КБ.\n',
+          timestamp: Date.now(),
+        };
+        store.appendTerminal(roomId, errEntry);
+        io.to(roomId).emit('terminal-output', { roomId, entry: errEntry } satisfies TerminalOutputPayload);
+        return;
+      }
+
+      room.code = rawCode;
+      room.isRunning = true;
+      room.lastExitCode = null;
+      store.clearTerminal(roomId);
+
+      io.to(roomId).emit('clear-terminal', { roomId });
+      const startedPayload: ExecutionStartedPayload = {
+        roomId,
+        startedAt: Date.now(),
+      };
+      io.to(roomId).emit('execution-started', startedPayload);
+
+      const handle = runPythonCode(rawCode, {
+        onChunk: (stream, text) => {
+          const entry: TerminalEntry = {
+            id: crypto.randomUUID(),
+            stream,
+            text,
+            timestamp: Date.now(),
+          };
+          store.appendTerminal(roomId, entry);
+          const outputPayload: TerminalOutputPayload = { roomId, entry };
+          io.to(roomId).emit('terminal-output', outputPayload);
+        },
+      });
+
+      room.activeRun = handle;
+
+      handle.done
+        .then((result) => {
+          room.isRunning = false;
+          room.activeRun = null;
+          room.lastExitCode = result.exitCode;
+
+          const finishedPayload: ExecutionFinishedPayload = {
+            roomId,
+            exitCode: result.exitCode,
+            signal: result.signal,
+            timedOut: result.timedOut,
+            outputTruncated: result.outputTruncated,
+            durationMs: result.durationMs,
+          };
+          io.to(roomId).emit('execution-finished', finishedPayload);
+        })
+        .catch((err: unknown) => {
+          room.isRunning = false;
+          room.activeRun = null;
+          room.lastExitCode = 1;
+          const message = err instanceof Error ? err.message : 'Неизвестная ошибка выполнения';
+          const entry: TerminalEntry = {
+            id: crypto.randomUUID(),
+            stream: 'stderr',
+            text: `${message}\n`,
+            timestamp: Date.now(),
+          };
+          store.appendTerminal(roomId, entry);
+          io.to(roomId).emit('terminal-output', { roomId, entry } satisfies TerminalOutputPayload);
+          io.to(roomId).emit('execution-finished', {
+            roomId,
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            outputTruncated: false,
+            durationMs: 0,
+          } satisfies ExecutionFinishedPayload);
+        });
+    });
+
+    socket.on('disconnect', () => {
+      leaveCurrentRoom();
+    });
+  });
+
+  return { io, store };
+}

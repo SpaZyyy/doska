@@ -1,0 +1,6 @@
+{
+  "name": "КодДоска — Совместные уроки Python",
+  "description": "Веб-платформа со сплит-экраном для онлайн-уроков программирования: интерактивная векторная доска tldraw, синхронный редактор Python (Monaco) и потоковый терминал.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

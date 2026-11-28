@@ -1,0 +1,682 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { nanoid } from 'nanoid';
+import { Check, Link2, Moon, Pencil, Sun, Users } from 'lucide-react';
+import type { Socket } from 'socket.io-client';
+import {
+  DEFAULT_PYTHON_CODE,
+  MAX_USER_NAME_LENGTH,
+  type EditorCursorBroadcast,
+  type ExecutionFinishedPayload,
+  type RoomParticipant,
+  type RoomStatePayload,
+  type RoomTheme,
+  type RoomUsersPayload,
+  type TerminalEntry,
+  type TerminalOutputPayload,
+  type ThemeChangePayload,
+} from '../shared/protocol';
+import { CodeEditor } from './components/CodeEditor';
+import { SplitPane } from './components/SplitPane';
+import { Terminal } from './components/Terminal';
+import { Whiteboard } from './components/Whiteboard';
+import { createRoomSocket } from './services/socket';
+import { formatParticipantCount, resolveOrCreateRoomId } from './utils/splitMath';
+import {
+  getOrCreateBrowserUserId,
+  getSavedUserName,
+  saveBrowserUserName,
+} from './utils/userIdentity';
+
+type LayoutPreset = 'board' | 'split' | 'code';
+
+const PRESET_WIDTHS: Record<LayoutPreset, number> = {
+  board: 72,
+  split: 50,
+  code: 28,
+};
+
+export default function App() {
+  const [roomId] = useState<string>(() => {
+    const { roomId: resolved, generated } = resolveOrCreateRoomId(window.location.search, () =>
+      nanoid(10)
+    );
+    if (generated) {
+      const nextUrl = `${window.location.pathname}?room=${encodeURIComponent(resolved)}`;
+      window.history.replaceState(null, '', nextUrl);
+    }
+    return resolved;
+  });
+
+  // Synchronized room-wide theme (changes for ALL participants in the room)
+  const [theme, setTheme] = useState<RoomTheme>('dark');
+
+  const [browserUserId] = useState<string>(() => getOrCreateBrowserUserId());
+  const savedNameRef = useRef<string | null>(getSavedUserName());
+  const [displayName, setDisplayName] = useState<string>(savedNameRef.current ?? 'Пользователь 1');
+  const [selfColor, setSelfColor] = useState<string>('#0EA5E9');
+  const [selfSocketId, setSelfSocketId] = useState<string | null>(null);
+  const [participants, setParticipants] = useState<RoomParticipant[]>([]);
+  const [participantsMenuOpen, setParticipantsMenuOpen] = useState<boolean>(false);
+  const participantsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Inline username editing state
+  const [isEditingName, setIsEditingName] = useState<boolean>(false);
+  const [nameDraft, setNameDraft] = useState<string>('');
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [socket, setSocket] = useState<Socket | null>(null);
+  const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>(
+    'connecting'
+  );
+  const [participantCount, setParticipantCount] = useState<number>(1);
+
+  // Code state
+  const [code, setCode] = useState<string>(DEFAULT_PYTHON_CODE);
+  const codeRef = useRef<string>(DEFAULT_PYTHON_CODE);
+  const [remoteSyncVersion, setRemoteSyncVersion] = useState<number>(0);
+
+  // Board initial snapshot state
+  const [initialBoardRecords, setInitialBoardRecords] = useState<Record<string, unknown> | null>(
+    null
+  );
+  const [initialBoardVersion, setInitialBoardVersion] = useState<number>(0);
+
+  // Terminal & execution state
+  const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [lastExecutionResult, setLastExecutionResult] = useState<ExecutionFinishedPayload | null>(
+    null
+  );
+
+  // Split pane state
+  const [horizontalSplit, setHorizontalSplit] = useState<number>(50);
+  const [verticalSplit, setVerticalSplit] = useState<number>(66);
+
+  // Copy link feedback
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  // Sync Tailwind dark root class whenever room theme changes
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+  }, [theme]);
+
+  useEffect(() => {
+    const client = createRoomSocket();
+    setSocket(client);
+
+    const join = () => {
+      setConnectionState('connected');
+      setSelfSocketId(client.id ?? null);
+      client.emit('join-room', {
+        roomId,
+        userId: browserUserId,
+        name: savedNameRef.current,
+      });
+    };
+
+    client.on('connect', join);
+
+    client.on('disconnect', () => {
+      setConnectionState('reconnecting');
+    });
+
+    client.on('room-state', (state: RoomStatePayload) => {
+      if (state.roomId !== roomId) return;
+      if (state.theme === 'dark' || state.theme === 'light') {
+        setTheme(state.theme);
+      }
+      codeRef.current = state.code;
+      setCode(state.code);
+      setRemoteSyncVersion((v) => v + 1);
+      setInitialBoardRecords(state.boardRecords);
+      setInitialBoardVersion((v) => v + 1);
+      setTerminalEntries(state.terminal);
+      setIsRunning(state.isRunning);
+      setParticipantCount(state.participantCount);
+      setParticipants(state.participants ?? []);
+
+      if (state.self) {
+        setSelfSocketId(state.self.socketId);
+        setDisplayName(state.self.name);
+        setSelfColor(state.self.color);
+      }
+
+      if (state.lastExitCode !== null) {
+        setLastExecutionResult({
+          roomId,
+          exitCode: state.lastExitCode,
+          signal: null,
+          timedOut: false,
+          outputTruncated: false,
+          durationMs: 0,
+        });
+      }
+    });
+
+    client.on('theme-change', (payload: ThemeChangePayload) => {
+      if (payload.roomId !== roomId) return;
+      if (payload.theme === 'dark' || payload.theme === 'light') {
+        setTheme(payload.theme);
+      }
+    });
+
+    client.on('room-users', (payload: RoomUsersPayload) => {
+      if (payload.roomId !== roomId) return;
+      setParticipantCount(payload.participantCount);
+      setParticipants(payload.participants ?? []);
+      const me = (payload.participants ?? []).find((p) => p.socketId === client.id);
+      if (me) {
+        setDisplayName(me.name);
+        setSelfColor(me.color);
+      }
+    });
+
+    client.on('editor-cursor', (payload: EditorCursorBroadcast) => {
+      if (payload.roomId !== roomId) return;
+      setParticipants((prev) =>
+        prev.map((peer) =>
+          peer.socketId === payload.socketId
+            ? { ...peer, name: payload.name, color: payload.color, editorCursor: payload.cursor }
+            : peer
+        )
+      );
+    });
+
+    client.on('user-left', (payload: { roomId?: string; socketId?: string }) => {
+      if (payload.roomId && payload.roomId !== roomId) return;
+      if (!payload.socketId) return;
+      setParticipants((prev) => prev.filter((peer) => peer.socketId !== payload.socketId));
+    });
+
+    client.on('code-change', (payload: { roomId?: string; code?: string }) => {
+      if (payload.roomId && payload.roomId !== roomId) return;
+      if (typeof payload.code !== 'string') return;
+      codeRef.current = payload.code;
+      setCode(payload.code);
+      setRemoteSyncVersion((v) => v + 1);
+    });
+
+    client.on('execution-started', (payload: { roomId?: string }) => {
+      if (payload.roomId && payload.roomId !== roomId) return;
+      setIsRunning(true);
+      setLastExecutionResult(null);
+    });
+
+    client.on('terminal-output', (payload: TerminalOutputPayload) => {
+      if (payload.roomId !== roomId) return;
+      setTerminalEntries((prev) => [...prev, payload.entry]);
+    });
+
+    client.on('execution-finished', (payload: ExecutionFinishedPayload) => {
+      if (payload.roomId !== roomId) return;
+      setIsRunning(false);
+      setLastExecutionResult(payload);
+    });
+
+    client.on('clear-terminal', (payload: { roomId?: string }) => {
+      if (payload.roomId && payload.roomId !== roomId) return;
+      setTerminalEntries([]);
+      setLastExecutionResult(null);
+    });
+
+    return () => {
+      client.disconnect();
+      setSocket(null);
+    };
+  }, [browserUserId, roomId]);
+
+  useEffect(() => {
+    if (isEditingName) {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    }
+  }, [isEditingName]);
+
+  // Close participants popover on outside click / Escape
+  useEffect(() => {
+    if (!participantsMenuOpen) return;
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        participantsMenuRef.current &&
+        !participantsMenuRef.current.contains(event.target as Node)
+      ) {
+        setParticipantsMenuOpen(false);
+      }
+    };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setParticipantsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [participantsMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleToggleRoomTheme = useCallback(() => {
+    const nextTheme: RoomTheme = theme === 'dark' ? 'light' : 'dark';
+    setTheme(nextTheme);
+    socket?.emit('theme-change', { roomId, theme: nextTheme });
+  }, [roomId, socket, theme]);
+
+  const handleStartEditName = () => {
+    setNameDraft(displayName);
+    setIsEditingName(true);
+  };
+
+  const handleCommitName = () => {
+    const saved = saveBrowserUserName(nameDraft);
+    setIsEditingName(false);
+    if (!saved) return;
+
+    savedNameRef.current = saved;
+    setDisplayName(saved);
+    socket?.emit('update-user-name', { roomId, name: saved });
+  };
+
+  const handleNameKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      handleCommitName();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      setIsEditingName(false);
+    }
+  };
+
+  const handleLocalCodeChange = useCallback(
+    (nextCode: string) => {
+      codeRef.current = nextCode;
+      setCode(nextCode);
+      socket?.emit('code-change', { roomId, code: nextCode });
+    },
+    [roomId, socket]
+  );
+
+  const handleLocalEditorCursorChange = useCallback(
+    (cursor: { lineNumber: number; column: number } | null) => {
+      if (!socket) return;
+      if (!cursor) {
+        socket.emit('editor-cursor', { roomId, cleared: true });
+      } else {
+        socket.emit('editor-cursor', {
+          roomId,
+          lineNumber: cursor.lineNumber,
+          column: cursor.column,
+        });
+      }
+    },
+    [roomId, socket]
+  );
+
+  const handleRunCode = useCallback(() => {
+    if (!socket || isRunning) return;
+    socket.emit('run-code', { roomId, code: codeRef.current });
+  }, [isRunning, roomId, socket]);
+
+  const handleStopCode = useCallback(() => {
+    socket?.emit('stop-code', { roomId });
+  }, [roomId, socket]);
+
+  const handleClearTerminal = useCallback(() => {
+    socket?.emit('clear-terminal', { roomId });
+  }, [roomId, socket]);
+
+  const handleCopyInviteLink = useCallback(async () => {
+    const shareUrl = window.location.href;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = shareUrl;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+
+    setCopiedLink(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopiedLink(false), 2000);
+  }, []);
+
+  const remotePeers = useMemo(
+    () => participants.filter((peer) => peer.socketId !== selfSocketId),
+    [participants, selfSocketId]
+  );
+
+  const visibleLegendParticipants = useMemo(() => {
+    if (participants.length > 0) return participants;
+    return [
+      {
+        socketId: selfSocketId ?? 'self',
+        userId: browserUserId,
+        name: displayName,
+        color: selfColor,
+        boardCursor: null,
+        editorCursor: null,
+      },
+    ];
+  }, [browserUserId, displayName, participants, selfColor, selfSocketId]);
+
+  const inlineParticipants = visibleLegendParticipants.slice(0, 3);
+  const overflowCount = Math.max(0, visibleLegendParticipants.length - inlineParticipants.length);
+
+  const activePreset: LayoutPreset | null =
+    Math.abs(horizontalSplit - PRESET_WIDTHS.board) <= 2
+      ? 'board'
+      : Math.abs(horizontalSplit - PRESET_WIDTHS.split) <= 2
+        ? 'split'
+        : Math.abs(horizontalSplit - PRESET_WIDTHS.code) <= 2
+          ? 'code'
+          : null;
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#0F1115] dark:text-[#E6EDF3]">
+      {/* Compact dual-theme top bar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 dark:border-white/10 dark:bg-[#0F1115]">
+        {/* Left: Layout presets + room ID + participant count & color legend */}
+        <div className="flex min-w-0 items-center gap-4">
+          <div
+            role="group"
+            aria-label="Пропорции экрана"
+            className="hidden sm:flex items-center gap-1 rounded-md bg-slate-100 p-0.5 dark:bg-[#181C24]"
+          >
+            {(
+              [
+                { id: 'board', label: 'Доска' },
+                { id: 'split', label: '50 / 50' },
+                { id: 'code', label: 'Код' },
+              ] as const
+            ).map((preset) => {
+              const selected = activePreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setHorizontalSplit(PRESET_WIDTHS[preset.id])}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 whitespace-nowrap shrink-0 ${
+                    selected
+                      ? 'bg-white text-slate-950 shadow-xs dark:bg-[#28303E] dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-[#8B96A8] dark:hover:text-[#E6EDF3]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex min-w-0 items-center gap-2.5 text-xs text-slate-600 dark:text-[#9BA6B8]">
+            <span
+              className="hidden xl:inline font-mono tabular-nums text-slate-700 dark:text-[#C9D3E3] whitespace-nowrap shrink-0"
+              data-testid="room-id-display"
+            >
+              Комната: {roomId}
+            </span>
+            <span aria-hidden="true" className="hidden xl:inline text-slate-300 dark:text-[#4B5565]">
+              ·
+            </span>
+
+            {/* Participant count + color-coded names legend */}
+            <div className="relative flex min-w-0 items-center gap-2.5" ref={participantsMenuRef}>
+              <button
+                type="button"
+                onClick={() => setParticipantsMenuOpen((prev) => !prev)}
+                aria-expanded={participantsMenuOpen}
+                aria-label="Список участников комнаты"
+                data-testid="participant-count"
+                className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium tabular-nums text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 dark:text-[#C9D3E3] dark:hover:bg-white/8 dark:hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Users className="h-3.5 w-3.5 text-slate-500 dark:text-[#8B96A8]" aria-hidden="true" />
+                <span>{formatParticipantCount(participantCount)}</span>
+              </button>
+
+              <div
+                data-testid="participants-legend"
+                className="hidden md:flex min-w-0 items-center gap-3 overflow-hidden"
+              >
+                {inlineParticipants.map((participant) => {
+                  const isSelf = participant.socketId === selfSocketId;
+                  return (
+                    <span
+                      key={participant.socketId}
+                      className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-[#D5DFEE] whitespace-nowrap shrink-0"
+                    >
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: participant.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="max-w-[120px] truncate font-medium">
+                        {participant.name}
+                      </span>
+                      {isSelf && (
+                        <span className="text-[11px] text-slate-400 dark:text-[#7D8A9E]">(вы)</span>
+                      )}
+                    </span>
+                  );
+                })}
+                {overflowCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setParticipantsMenuOpen((prev) => !prev)}
+                    className="text-xs font-medium text-sky-600 hover:underline dark:text-sky-400 whitespace-nowrap shrink-0"
+                  >
+                    +{overflowCount}
+                  </button>
+                )}
+              </div>
+
+              {participantsMenuOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Участники комнаты"
+                  className="absolute left-0 top-full z-40 mt-2 w-60 rounded-lg border border-slate-200 bg-white p-2 shadow-xl dark:border-white/12 dark:bg-[#161920]"
+                >
+                  <div className="px-2 pb-1.5 text-[11px] font-medium text-slate-500 dark:text-[#8B96A8]">
+                    Участники и цвета курсоров
+                  </div>
+                  <ul className="space-y-1">
+                    {visibleLegendParticipants.map((participant) => {
+                      const isSelf = participant.socketId === selfSocketId;
+                      return (
+                        <li
+                          key={participant.socketId}
+                          className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs text-slate-800 dark:text-[#E6EDF3]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: participant.color }}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate font-medium">{participant.name}</span>
+                          </span>
+                          {isSelf && (
+                            <span className="text-[11px] text-slate-400 dark:text-[#7D8A9E] shrink-0">
+                              вы
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
+
+            {connectionState !== 'connected' && (
+              <>
+                <span aria-hidden="true" className="text-slate-300 dark:text-[#4B5565]">
+                  ·
+                </span>
+                <span className="text-amber-600 dark:text-amber-300 whitespace-nowrap shrink-0">
+                  {connectionState === 'connecting' ? 'Подключение...' : 'Переподключение...'}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Synced Room Theme toggle + Editable Display Name + Copy Invite Link */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleToggleRoomTheme}
+            aria-label={
+              theme === 'dark'
+                ? 'Включить светлую тему для всех участников'
+                : 'Включить тёмную тему для всех участников'
+            }
+            data-testid="theme-toggle-button"
+            title="Переключить тему доски и редактора для всех участников комнаты"
+            className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 dark:border-white/10 dark:bg-[#161A22] dark:text-[#E6EDF3] dark:hover:border-white/20 dark:hover:bg-[#1E2430] dark:hover:text-white whitespace-nowrap shrink-0"
+          >
+            {theme === 'dark' ? (
+              <>
+                <Sun className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                <span className="hidden lg:inline">Светлая</span>
+              </>
+            ) : (
+              <>
+                <Moon className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                <span className="hidden lg:inline">Тёмная</span>
+              </>
+            )}
+          </button>
+
+          {isEditingName ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleCommitName();
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                ref={nameInputRef}
+                type="text"
+                aria-label="Имя пользователя"
+                maxLength={MAX_USER_NAME_LENGTH}
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onKeyDown={handleNameKeyDown}
+                onKeyUp={(e) => e.stopPropagation()}
+                onBlur={handleCommitName}
+                placeholder="Ваше имя"
+                className="h-7 w-36 rounded-md border border-sky-500/70 bg-white px-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40 dark:bg-[#181C24] dark:text-white dark:placeholder-[#687487]"
+              />
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={handleStartEditName}
+              aria-label="Изменить имя пользователя"
+              data-testid="user-name-button"
+              title="Нажмите, чтобы изменить имя (сохраняется в браузере)"
+              className="flex items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 dark:border-white/10 dark:bg-[#161A22] dark:text-[#E6EDF3] dark:hover:border-white/20 dark:hover:bg-[#1E2430] dark:hover:text-white whitespace-nowrap shrink-0"
+            >
+              <span
+                className="h-2.5 w-2.5 rounded-full shrink-0"
+                style={{ backgroundColor: selfColor }}
+                aria-hidden="true"
+              />
+              <span className="max-w-[120px] truncate">{displayName}</span>
+              <Pencil className="h-3 w-3 text-slate-400 dark:text-[#7D8A9E]" aria-hidden="true" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleCopyInviteLink}
+            className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-500 active:bg-sky-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 whitespace-nowrap shrink-0"
+          >
+            {copiedLink ? (
+              <>
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Ссылка скопирована</span>
+              </>
+            ) : (
+              <>
+                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Скопировать ссылку</span>
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main 50/50 split workspace */}
+      <main className="min-h-0 flex-1 overflow-hidden">
+        <SplitPane
+          direction="horizontal"
+          sizePercent={horizontalSplit}
+          onChangeSize={setHorizontalSplit}
+          minPercent={22}
+          maxPercent={78}
+          dividerLabel="Изменить ширину доски и редактора"
+          first={
+            <Whiteboard
+              socket={socket}
+              roomId={roomId}
+              theme={theme}
+              initialRecords={initialBoardRecords}
+              initialRecordsVersion={initialBoardVersion}
+              participants={participants}
+              selfSocketId={selfSocketId}
+            />
+          }
+          second={
+            <SplitPane
+              direction="vertical"
+              sizePercent={verticalSplit}
+              onChangeSize={setVerticalSplit}
+              minPercent={30}
+              maxPercent={82}
+              dividerLabel="Изменить высоту редактора и терминала"
+              first={
+                <CodeEditor
+                  code={code}
+                  roomId={roomId}
+                  theme={theme}
+                  remoteSyncVersion={remoteSyncVersion}
+                  isRunning={isRunning}
+                  remotePeers={remotePeers}
+                  onLocalCodeChange={handleLocalCodeChange}
+                  onLocalCursorChange={handleLocalEditorCursorChange}
+                  onRunCode={handleRunCode}
+                  onStopCode={handleStopCode}
+                />
+              }
+              second={
+                <Terminal
+                  entries={terminalEntries}
+                  isRunning={isRunning}
+                  lastResult={lastExecutionResult}
+                  onClear={handleClearTerminal}
+                />
+              }
+            />
+          }
+        />
+      </main>
+    </div>
+  );
+}
