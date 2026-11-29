@@ -13,9 +13,9 @@ import {
   type TerminalEntry,
   type TerminalOutputPayload,
   type ThemeChangePayload,
-} from '../shared/protocol';
-import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner';
-import { RoomStore } from './roomStore';
+} from '../shared/protocol.ts';
+import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner.ts';
+import { RoomStore } from './roomStore.ts';
 
 export function attachSocketServer(httpServer: HttpServer, allowedOrigins: string[] | boolean) {
   const io = new SocketIOServer(httpServer, {

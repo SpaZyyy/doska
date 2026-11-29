@@ -9,8 +9,8 @@ import {
   type RoomStatePayload,
   type RoomTheme,
   type TerminalEntry,
-} from '../shared/protocol';
-import type { PythonExecutionHandle } from './pythonRunner';
+} from '../shared/protocol.ts';
+import type { PythonExecutionHandle } from './pythonRunner.ts';
 
 export const MAX_TERMINAL_ENTRIES = 400;
 export const MAX_BOARD_RECORDS = 5000;

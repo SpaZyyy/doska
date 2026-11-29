@@ -1,7 +1,7 @@
 import cors from 'cors';
 import express, { type Express } from 'express';
 import http, { type Server as HttpServer } from 'node:http';
-import { attachSocketServer } from './socketHandler';
+import { attachSocketServer } from './socketHandler.ts';
 
 export interface BackendServerContext {
   app: Express;
