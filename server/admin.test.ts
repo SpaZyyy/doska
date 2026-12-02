@@ -1,17 +1,31 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { io, type Socket } from 'socket.io-client';
 import { createBackendServer } from './index.ts';
+import { hashAdminKey, loadAdminKeyVerifier } from './adminKey.ts';
 
 test('admin access is private and can restrict new connections to an existing room', async (t) => {
-  const key = randomBytes(32).toString('base64url');
-  const previous = process.env.ADMIN_ACCESS_KEY_SHA256;
-  process.env.ADMIN_ACCESS_KEY_SHA256 = createHash('sha256').update(key).digest('hex');
+  const key = randomBytes(16).toString('base64url');
+  const pepper = randomBytes(32);
+  const directory = await mkdtemp(join(tmpdir(), 'doska-admin-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pepperFile = join(directory, 'pepper');
+  await writeFile(pepperFile, pepper.toString('hex'), { mode: 0o600 });
+  const hash = await hashAdminKey(key, pepper);
+  const previousHash = process.env.ADMIN_ACCESS_KEY_SCRYPT;
+  const previousPepperFile = process.env.ADMIN_ACCESS_KEY_PEPPER_FILE;
+  process.env.ADMIN_ACCESS_KEY_SCRYPT = hash;
+  process.env.ADMIN_ACCESS_KEY_PEPPER_FILE = pepperFile;
   const { httpServer } = createBackendServer();
-  if (previous === undefined) delete process.env.ADMIN_ACCESS_KEY_SHA256;
-  else process.env.ADMIN_ACCESS_KEY_SHA256 = previous;
+  if (previousHash === undefined) delete process.env.ADMIN_ACCESS_KEY_SCRYPT;
+  else process.env.ADMIN_ACCESS_KEY_SCRYPT = previousHash;
+  if (previousPepperFile === undefined) delete process.env.ADMIN_ACCESS_KEY_PEPPER_FILE;
+  else process.env.ADMIN_ACCESS_KEY_PEPPER_FILE = previousPepperFile;
 
   const listening = once(httpServer, 'listening');
   httpServer.listen(0, '127.0.0.1');
@@ -103,6 +117,20 @@ test('admin access is private and can restrict new connections to an existing ro
 
   assert.equal((await admin('/logout', { method: 'POST', headers: { ...jsonHeaders, Cookie: cookie } })).status, 204);
   assert.equal((await admin('/rooms', { headers: { Cookie: cookie } })).status, 401);
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    assert.equal((await login('incorrect fixture key')).status, 401);
+  }
+  const limited = await login(key);
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) > 0);
+});
+
+test('legacy keys still work when scrypt is unset, and a broken rotation fails closed', async () => {
+  const key = randomBytes(32).toString('base64url');
+  const legacy = { ADMIN_ACCESS_KEY_SHA256: createHash('sha256').update(key).digest('hex') };
+  assert.equal(await loadAdminKeyVerifier(legacy)?.(key), true);
+  assert.equal(loadAdminKeyVerifier({ ...legacy, ADMIN_ACCESS_KEY_SCRYPT: 'invalid' }), null);
 });
 
 function waitFor(client: Socket, eventName: string): Promise<string> {

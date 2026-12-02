@@ -1,18 +1,23 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import express, { type CookieOptions, type ErrorRequestHandler } from 'express';
 import { isValidRoomId } from '../shared/protocol.ts';
+import { loadAdminKeyVerifier } from './adminKey.ts';
 import type { RoomStore } from './roomStore.ts';
 
 const SESSION_COOKIE = 'doska_admin';
 const SESSION_DURATION_MS = 8 * 60 * 60 * 1000;
 const MAX_SESSIONS = 8;
-const ACCESS_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const LOGIN_WINDOW_MS = 60_000;
+const MAX_LOGIN_ATTEMPTS = 8;
+const MAX_CONCURRENT_VERIFICATIONS = 2;
 
 export function createAdminRouter(store: RoomStore) {
   const router = express.Router();
-  const rawDigest = process.env.ADMIN_ACCESS_KEY_SHA256?.trim() ?? '';
-  const accessKeyDigest = /^[a-f0-9]{64}$/i.test(rawDigest) ? Buffer.from(rawDigest, 'hex') : null;
+  const verifyKey = loadAdminKeyVerifier();
   const sessions = new Map<string, number>();
+  const loginAttempts: number[] = [];
+  let activeVerifications = 0;
   const cookieOptions: CookieOptions = {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
@@ -25,7 +30,7 @@ export function createAdminRouter(store: RoomStore) {
   router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
     res.set('X-Content-Type-Options', 'nosniff');
-    if (!accessKeyDigest) {
+    if (!verifyKey) {
       res.status(503).json({ message: 'Доступ к админ-панели ещё не настроен.' });
       return;
     }
@@ -45,17 +50,42 @@ export function createAdminRouter(store: RoomStore) {
   };
   router.use(invalidJson);
 
-  router.post('/login', (req, res) => {
+  router.post('/login', async (req, res, next) => {
     const key: unknown = req.body?.key;
-    if (!accessKeyDigest || typeof key !== 'string' || !ACCESS_KEY_PATTERN.test(key) ||
-        !timingSafeEqual(createHash('sha256').update(key).digest(), accessKeyDigest)) {
+    if (!verifyKey || typeof key !== 'string' || key.length === 0 || Buffer.byteLength(key, 'utf8') > 128) {
       res.status(401).json({ message: 'Неверный ключ доступа.' });
       return;
     }
 
     const now = Date.now();
+    while (loginAttempts.length && loginAttempts[0] <= now - LOGIN_WINDOW_MS) loginAttempts.shift();
+    if (loginAttempts.length >= MAX_LOGIN_ATTEMPTS || activeVerifications >= MAX_CONCURRENT_VERIFICATIONS) {
+      const retryAfter = loginAttempts.length >= MAX_LOGIN_ATTEMPTS
+        ? Math.max(1, Math.ceil((loginAttempts[0] + LOGIN_WINDOW_MS - now) / 1000))
+        : 1;
+      res.set('Retry-After', String(retryAfter));
+      res.status(429).json({ message: `Слишком много попыток входа. Повторите через ${retryAfter} сек.` });
+      return;
+    }
+
+    loginAttempts.push(now);
+    activeVerifications++;
+    try {
+      if (!await verifyKey(key)) {
+        res.status(401).json({ message: 'Неверный ключ доступа.' });
+        return;
+      }
+    } catch (error) {
+      next(error);
+      return;
+    } finally {
+      activeVerifications--;
+    }
+    loginAttempts.length = 0;
+
+    const verifiedAt = Date.now();
     for (const [token, expiresAt] of sessions) {
-      if (expiresAt <= now) sessions.delete(token);
+      if (expiresAt <= verifiedAt) sessions.delete(token);
     }
     const previousToken = getSessionToken(req.headers.cookie);
     if (previousToken) sessions.delete(previousToken);
@@ -65,7 +95,7 @@ export function createAdminRouter(store: RoomStore) {
     }
 
     const token = randomBytes(32).toString('base64url');
-    sessions.set(token, now + SESSION_DURATION_MS);
+    sessions.set(token, verifiedAt + SESSION_DURATION_MS);
     res.cookie(SESSION_COOKIE, token, { ...cookieOptions, maxAge: SESSION_DURATION_MS });
     res.sendStatus(204);
   });
@@ -132,5 +162,5 @@ function getSessionToken(cookieHeader: string | undefined): string | null {
   const prefix = `${SESSION_COOKIE}=`;
   const cookie = cookieHeader?.split(';').map((value) => value.trim()).find((value) => value.startsWith(prefix));
   const token = cookie?.slice(prefix.length);
-  return token && ACCESS_KEY_PATTERN.test(token) ? token : null;
+  return token && SESSION_TOKEN_PATTERN.test(token) ? token : null;
 }
