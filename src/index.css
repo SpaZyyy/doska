@@ -80,3 +80,87 @@ html.dark {
 .dark .terminal-scroll::-webkit-scrollbar-thumb:hover {
   background: #3d4656;
 }
+
+.peer-pointers {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.peer-pointer {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  display: flex;
+  align-items: flex-end;
+  visibility: hidden;
+  will-change: transform;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 35%));
+}
+
+.peer-pointer span {
+  max-width: 9rem;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #171c25;
+  border: 1px solid var(--peer-color);
+  color: white;
+  font-size: 11px;
+  line-height: 1.15;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.peer-text-caret {
+  display: block;
+  width: 2px;
+  background: var(--peer-color);
+  pointer-events: none;
+}
+
+.whiteboard-host,
+.code-editor,
+.terminal-pane {
+  container-type: inline-size;
+}
+
+@container (max-width: 680px) {
+  .whiteboard-host .board-zoom,
+  .whiteboard-host .tlui-navigation-panel {
+    bottom: 3.5rem;
+  }
+}
+
+@container (max-width: 300px) {
+  .editor-action-label,
+  .terminal-action-label,
+  .terminal-duration {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .workspace-header button,
+  .editor-toolbar button,
+  .terminal-toolbar button,
+  .board-zoom button {
+    touch-action: manipulation;
+  }
+
+  .workspace-header button,
+  .editor-toolbar button,
+  .terminal-toolbar button {
+    min-height: 2.375rem;
+  }
+
+  .split-divider-x {
+    width: 16px;
+  }
+
+  .split-divider-y {
+    height: 16px;
+  }
+}

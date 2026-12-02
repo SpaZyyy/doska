@@ -46,10 +46,10 @@ export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalPr
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-amber-600 dark:text-amber-300 whitespace-nowrap shrink-0 tabular-nums">
           <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Таймаут (10 с)</span>
-          <span aria-hidden="true" className="text-slate-400 dark:text-[#4B5565]">
+          <span aria-hidden="true" className="terminal-duration text-slate-400 dark:text-[#4B5565]">
             ·
           </span>
-          <span className="text-slate-500 dark:text-[#8B96A8]">
+          <span className="terminal-duration text-slate-500 dark:text-[#8B96A8]">
             {formatDurationMs(lastResult.durationMs)}
           </span>
         </span>
@@ -61,10 +61,10 @@ export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalPr
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-amber-600 dark:text-amber-300 whitespace-nowrap shrink-0 tabular-nums">
           <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Лимит вывода 50 КБ</span>
-          <span aria-hidden="true" className="text-slate-400 dark:text-[#4B5565]">
+          <span aria-hidden="true" className="terminal-duration text-slate-400 dark:text-[#4B5565]">
             ·
           </span>
-          <span className="text-slate-500 dark:text-[#8B96A8]">
+          <span className="terminal-duration text-slate-500 dark:text-[#8B96A8]">
             {formatDurationMs(lastResult.durationMs)}
           </span>
         </span>
@@ -87,10 +87,10 @@ export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalPr
         <span>
           Код возврата: {lastResult.exitCode !== null ? lastResult.exitCode : lastResult.signal ?? '—'}
         </span>
-        <span aria-hidden="true" className="text-slate-400 dark:text-[#4B5565]">
+        <span aria-hidden="true" className="terminal-duration text-slate-400 dark:text-[#4B5565]">
           ·
         </span>
-        <span className="text-slate-500 dark:text-[#8B96A8]">
+        <span className="terminal-duration text-slate-500 dark:text-[#8B96A8]">
           {formatDurationMs(lastResult.durationMs)}
         </span>
       </span>
@@ -101,10 +101,10 @@ export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalPr
     <section
       aria-label="Терминал вывода Python"
       data-testid="terminal-pane"
-      className="flex h-full w-full flex-col bg-slate-50 dark:bg-[#111318]"
+      className="terminal-pane flex h-full w-full flex-col bg-slate-50 dark:bg-[#111318]"
     >
       {/* Terminal header */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-slate-100/80 px-3.5 dark:border-white/10 dark:bg-[#161920]">
+      <div className="terminal-toolbar flex h-10 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-slate-100/80 px-3.5 dark:border-white/10 dark:bg-[#161920]">
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-[#E6EDF3] whitespace-nowrap shrink-0">
             <TerminalIcon className="h-3.5 w-3.5 text-slate-500 dark:text-[#8B96A8]" aria-hidden="true" />
@@ -121,7 +121,7 @@ export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalPr
           className="flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 dark:text-[#9BA6B8] dark:hover:bg-white/5 dark:hover:text-[#E6EDF3] whitespace-nowrap shrink-0"
         >
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Очистить</span>
+          <span className="terminal-action-label">Очистить</span>
         </button>
       </div>
 

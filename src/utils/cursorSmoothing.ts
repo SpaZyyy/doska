@@ -1,149 +1,73 @@
-export interface CameraSnapshot {
+export interface PointerPoint {
   x: number;
   y: number;
-  z: number;
 }
 
-export interface SmoothedCursorState {
-  currentX: number;
-  currentY: number;
-  targetX: number;
-  targetY: number;
-  pageId: string;
-  color: string;
-  visible: boolean;
-  initialized: boolean;
-  lastPacketAt: number;
+interface TimedPoint extends PointerPoint {
+  at: number;
 }
 
-export interface IncomingCursorSample {
-  x: number;
-  y: number;
-  pageId: string;
-  color: string;
-  visible: boolean;
+export interface PointerMotion {
+  points: TimedPoint[];
+  clockOffset: number | null;
+  position: PointerPoint;
 }
 
-export interface SmoothingStepResult {
-  settled: boolean;
-}
+export const POINTER_PLAYBACK_DELAY_MS = 48;
 
-const DEFAULT_SNAP_DISTANCE_PX = 900;
-const DEFAULT_IDLE_SNAP_MS = 400;
-const DEFAULT_SMOOTHING_LAMBDA = 20;
-const DEFAULT_SETTLE_EPSILON = 0.2;
-const MAX_DT_SECONDS = 0.064;
-
-/**
- * Updates a peer's smoothed cursor target in page coordinates.
- * Snaps immediately when the cursor first appears, switches pages, or returns
- * after an idle gap with a huge jump so it never flies across the screen.
- */
-export function updateCursorTarget(
-  prev: SmoothedCursorState | undefined,
-  sample: IncomingCursorSample,
-  nowMs: number,
-  snapDistancePx: number = DEFAULT_SNAP_DISTANCE_PX,
-  idleSnapMs: number = DEFAULT_IDLE_SNAP_MS
-): SmoothedCursorState {
-  if (!sample.visible) {
+export function queuePointerSample(
+  motion: PointerMotion | undefined,
+  point: PointerPoint,
+  receivedAt: number,
+  sentAt?: number
+): PointerMotion {
+  const measuredOffset = sentAt === undefined ? null : receivedAt - sentAt;
+  if (!motion) {
     return {
-      currentX: prev?.currentX ?? sample.x,
-      currentY: prev?.currentY ?? sample.y,
-      targetX: sample.x,
-      targetY: sample.y,
-      pageId: sample.pageId,
-      color: sample.color,
-      visible: false,
-      initialized: false,
-      lastPacketAt: nowMs,
+      points: [{ ...point, at: receivedAt }],
+      clockOffset: measuredOffset,
+      position: point,
     };
   }
 
-  if (!prev || !prev.initialized || !prev.visible || prev.pageId !== sample.pageId) {
-    return {
-      currentX: sample.x,
-      currentY: sample.y,
-      targetX: sample.x,
-      targetY: sample.y,
-      pageId: sample.pageId,
-      color: sample.color,
-      visible: true,
-      initialized: true,
-      lastPacketAt: nowMs,
-    };
+  if (measuredOffset !== null) {
+    motion.clockOffset = Math.min(motion.clockOffset ?? measuredOffset, measuredOffset);
   }
+  const mappedAt = sentAt === undefined || motion.clockOffset === null
+    ? receivedAt
+    : sentAt + motion.clockOffset;
+  const previous = motion.points[motion.points.length - 1];
+  const playbackAt = receivedAt - POINTER_PLAYBACK_DELAY_MS;
 
-  const dist = Math.hypot(sample.x - prev.currentX, sample.y - prev.currentY);
-  const idleMs = nowMs - prev.lastPacketAt;
-  const shouldSnap = idleMs >= idleSnapMs && dist >= snapDistancePx;
-
-  return {
-    currentX: shouldSnap ? sample.x : prev.currentX,
-    currentY: shouldSnap ? sample.y : prev.currentY,
-    targetX: sample.x,
-    targetY: sample.y,
-    pageId: sample.pageId,
-    color: sample.color,
-    visible: true,
-    initialized: true,
-    lastPacketAt: nowMs,
-  };
+  // If the renderer already reached the end of the last segment, resume
+  // from the displayed position rather than jumping to a late sample.
+  if (previous.at <= playbackAt) {
+    motion.points = [{ ...motion.position, at: playbackAt }];
+  }
+  const at = Math.max(mappedAt, playbackAt + 16);
+  if (at <= previous.at && motion.points.length > 1) {
+    motion.points[motion.points.length - 1] = { ...point, at: previous.at };
+  } else {
+    motion.points.push({ ...point, at: Math.max(at, previous.at + 1) });
+  }
+  return motion;
 }
 
-/**
- * Advances a cursor toward its target using frame-rate-independent exponential smoothing.
- * Mutates `state.currentX` and `state.currentY` in place to avoid allocations in rAF loops.
- */
-export function stepCursorSmoothing(
-  state: SmoothedCursorState,
-  dtSeconds: number,
-  lambda: number = DEFAULT_SMOOTHING_LAMBDA,
-  settleEpsilon: number = DEFAULT_SETTLE_EPSILON
-): SmoothingStepResult {
-  if (!state.visible || !state.initialized) {
-    return { settled: true };
+export function advancePointer(motion: PointerMotion, now: number): boolean {
+  const playbackAt = now - POINTER_PLAYBACK_DELAY_MS;
+  const points = motion.points;
+  while (points.length > 1 && points[1].at <= playbackAt) points.shift();
+
+  const [from, to] = points;
+  if (!to || playbackAt <= from.at) {
+    motion.position = from;
+    return Boolean(to);
   }
 
-  const dx = state.targetX - state.currentX;
-  const dy = state.targetY - state.currentY;
-  const dist = Math.hypot(dx, dy);
-
-  if (dist <= settleEpsilon) {
-    state.currentX = state.targetX;
-    state.currentY = state.targetY;
-    return { settled: true };
-  }
-
-  const clampedDt = Math.max(0, Math.min(MAX_DT_SECONDS, dtSeconds));
-  if (clampedDt === 0) {
-    return { settled: false };
-  }
-
-  const alpha = 1 - Math.exp(-lambda * clampedDt);
-  state.currentX += dx * alpha;
-  state.currentY += dy * alpha;
-
-  const remaining = Math.hypot(state.targetX - state.currentX, state.targetY - state.currentY);
-  if (remaining <= settleEpsilon) {
-    state.currentX = state.targetX;
-    state.currentY = state.targetY;
-    return { settled: true };
-  }
-
-  return { settled: false };
-}
-
-/**
- * Converts a tldraw page-space point into whiteboard-container-local CSS pixel coordinates.
- */
-export function pagePointToViewportOffset(
-  pageX: number,
-  pageY: number,
-  camera: CameraSnapshot
-): { x: number; y: number } {
-  return {
-    x: (pageX + camera.x) * camera.z,
-    y: (pageY + camera.y) * camera.z,
+  const progress = (playbackAt - from.at) / (to.at - from.at);
+  motion.position = {
+    x: from.x + (to.x - from.x) * progress,
+    y: from.y + (to.y - from.y) * progress,
   };
+  return true;
 }

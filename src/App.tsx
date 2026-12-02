@@ -29,6 +29,8 @@ import {
 
 type LayoutPreset = 'board' | 'split' | 'code';
 
+const STACKED_WORKSPACE = '(max-width: 1100px) and (orientation: portrait), (max-width: 640px)';
+
 const PRESET_WIDTHS: Record<LayoutPreset, number> = {
   board: 72,
   split: 50,
@@ -89,8 +91,19 @@ export default function App() {
   );
 
   // Split pane state
-  const [horizontalSplit, setHorizontalSplit] = useState<number>(50);
+  const [horizontalSplit, setHorizontalSplit] = useState(50);
+  const [stackedSplit, setStackedSplit] = useState(50);
+  const [stackedWorkspace, setStackedWorkspace] = useState(() => window.matchMedia(STACKED_WORKSPACE).matches);
+  const workspaceSplit = stackedWorkspace ? stackedSplit : horizontalSplit;
+  const setWorkspaceSplit = stackedWorkspace ? setStackedSplit : setHorizontalSplit;
   const [verticalSplit, setVerticalSplit] = useState<number>(66);
+
+  useEffect(() => {
+    const query = window.matchMedia(STACKED_WORKSPACE);
+    const update = () => setStackedWorkspace(query.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
 
   // Copy link feedback
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
@@ -306,7 +319,7 @@ export default function App() {
 
   const handleLocalEditorCursorChange = useCallback(
     (cursor: { lineNumber: number; column: number } | null) => {
-      if (!socket) return;
+      if (!socket?.connected) return;
       if (!cursor) {
         socket.emit('editor-cursor', { roomId, cleared: true });
       } else {
@@ -378,20 +391,20 @@ export default function App() {
   const overflowCount = Math.max(0, visibleLegendParticipants.length - inlineParticipants.length);
 
   const activePreset: LayoutPreset | null =
-    Math.abs(horizontalSplit - PRESET_WIDTHS.board) <= 2
+    Math.abs(workspaceSplit - PRESET_WIDTHS.board) <= 2
       ? 'board'
-      : Math.abs(horizontalSplit - PRESET_WIDTHS.split) <= 2
+      : Math.abs(workspaceSplit - PRESET_WIDTHS.split) <= 2
         ? 'split'
-        : Math.abs(horizontalSplit - PRESET_WIDTHS.code) <= 2
+        : Math.abs(workspaceSplit - PRESET_WIDTHS.code) <= 2
           ? 'code'
           : null;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#0F1115] dark:text-[#E6EDF3]">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#0F1115] dark:text-[#E6EDF3]">
       {/* Compact dual-theme top bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 dark:border-white/10 dark:bg-[#0F1115]">
+      <header className="workspace-header flex h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-2 sm:gap-4 sm:px-4 dark:border-white/10 dark:bg-[#0F1115]">
         {/* Left: Layout presets + room ID + participant count & color legend */}
-        <div className="flex min-w-0 items-center gap-4">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-4">
           <div
             role="group"
             aria-label="Пропорции экрана"
@@ -410,7 +423,7 @@ export default function App() {
                   key={preset.id}
                   type="button"
                   aria-pressed={selected}
-                  onClick={() => setHorizontalSplit(PRESET_WIDTHS[preset.id])}
+                  onClick={() => setWorkspaceSplit(PRESET_WIDTHS[preset.id])}
                   className={`rounded px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 whitespace-nowrap shrink-0 ${
                     selected
                       ? 'bg-white text-slate-950 shadow-xs dark:bg-[#28303E] dark:text-white'
@@ -450,7 +463,7 @@ export default function App() {
 
               <div
                 data-testid="participants-legend"
-                className="hidden md:flex min-w-0 items-center gap-3 overflow-hidden"
+                className="hidden xl:flex min-w-0 items-center gap-3 overflow-hidden"
               >
                 {inlineParticipants.map((participant) => {
                   const isSelf = participant.socketId === selfSocketId;
@@ -581,7 +594,7 @@ export default function App() {
                 onKeyUp={(e) => e.stopPropagation()}
                 onBlur={handleCommitName}
                 placeholder="Ваше имя"
-                className="h-7 w-36 rounded-md border border-sky-500/70 bg-white px-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40 dark:bg-[#181C24] dark:text-white dark:placeholder-[#687487]"
+                className="h-7 w-24 sm:w-36 rounded-md border border-sky-500/70 bg-white px-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40 dark:bg-[#181C24] dark:text-white dark:placeholder-[#687487]"
               />
             </form>
           ) : (
@@ -598,7 +611,7 @@ export default function App() {
                 style={{ backgroundColor: selfColor }}
                 aria-hidden="true"
               />
-              <span className="max-w-[120px] truncate">{displayName}</span>
+              <span className="max-w-20 truncate sm:max-w-[120px]">{displayName}</span>
               <Pencil className="h-3 w-3 text-slate-400 dark:text-[#7D8A9E]" aria-hidden="true" />
             </button>
           )}
@@ -606,32 +619,34 @@ export default function App() {
           <button
             type="button"
             onClick={handleCopyInviteLink}
+            aria-label={copiedLink ? 'Ссылка скопирована' : 'Скопировать ссылку'}
             className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-500 active:bg-sky-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 whitespace-nowrap shrink-0"
           >
             {copiedLink ? (
               <>
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Ссылка скопирована</span>
+                <span className="hidden lg:inline">Ссылка скопирована</span>
               </>
             ) : (
               <>
                 <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Скопировать ссылку</span>
+                <span className="hidden lg:inline">Скопировать ссылку</span>
               </>
             )}
           </button>
         </div>
       </header>
 
-      {/* Main 50/50 split workspace */}
+      {/* Workspace */}
       <main className="min-h-0 flex-1 overflow-hidden">
         <SplitPane
-          direction="horizontal"
-          sizePercent={horizontalSplit}
-          onChangeSize={setHorizontalSplit}
+          direction={stackedWorkspace ? 'vertical' : 'horizontal'}
+          sizePercent={workspaceSplit}
+          onChangeSize={setWorkspaceSplit}
+          resetPercent={50}
           minPercent={22}
           maxPercent={78}
-          dividerLabel="Изменить ширину доски и редактора"
+          dividerLabel={stackedWorkspace ? 'Изменить высоту доски и редактора' : 'Изменить ширину доски и редактора'}
           first={
             <Whiteboard
               socket={socket}
@@ -639,8 +654,6 @@ export default function App() {
               theme={theme}
               initialRecords={initialBoardRecords}
               initialRecordsVersion={initialBoardVersion}
-              participants={participants}
-              selfSocketId={selfSocketId}
             />
           }
           second={
@@ -653,6 +666,7 @@ export default function App() {
               dividerLabel="Изменить высоту редактора и терминала"
               first={
                 <CodeEditor
+                  socket={socket}
                   code={code}
                   roomId={roomId}
                   theme={theme}

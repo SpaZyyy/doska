@@ -153,6 +153,10 @@ export class RoomStore {
     const participant = room.participants.get(socketId);
     if (!participant) return null;
 
+    const previous = participant.boardCursor;
+    if (!cursor.visible && previous?.visible &&
+      (cursor.surface ?? 'board') !== (previous.surface ?? 'board')) return null;
+
     participant.boardCursor = cursor;
     room.lastActivityAt = Date.now();
     return participant;

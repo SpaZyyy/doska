@@ -138,3 +138,13 @@ test('forwards only accepted document records and bounds additions sent as updat
   assert.deepEqual(update?.updated, { [page.id]: [page, changedPage] });
   assert.equal(Object.keys(room.boardRecords).length, MAX_BOARD_RECORDS);
 });
+
+test('a delayed hide from the previous pane does not clear the active pointer', () => {
+  const store = new RoomStore();
+  const { room, participant } = store.addParticipant('room_pointer', 'sock-1');
+  const board = { x: 100, y: 200, pageId: 'page:page', visible: true, lastActivityTimestamp: 1000 };
+  const editor = { ...board, surface: 'editor' as const, pageId: 'editor', x: 0.2, y: 0.5 };
+  store.updateBoardCursor(room.roomId, participant.socketId, editor);
+  assert.equal(store.updateBoardCursor(room.roomId, participant.socketId, { ...board, visible: false }), null);
+  assert.deepEqual(participant.boardCursor, editor);
+});

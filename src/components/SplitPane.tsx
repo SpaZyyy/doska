@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { clampSplitPercent } from '../utils/splitMath';
 
 interface SplitPaneProps {
@@ -6,9 +6,10 @@ interface SplitPaneProps {
   sizePercent: number;
   onChangeSize: (nextPercent: number) => void;
   minPercent?: number;
+  resetPercent?: number;
   maxPercent?: number;
-  first: React.ReactNode;
-  second: React.ReactNode;
+  first: ReactNode;
+  second: ReactNode;
   dividerLabel: string;
   className?: string;
 }
@@ -18,6 +19,7 @@ export function SplitPane({
   sizePercent,
   onChangeSize,
   minPercent = 22,
+  resetPercent,
   maxPercent = 78,
   first,
   second,
@@ -25,51 +27,39 @@ export function SplitPane({
   className = '',
 }: SplitPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const drag = useRef<{ pointerId: number; offset: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-
   const isHorizontal = direction === 'horizontal';
 
-  const updateFromPointer = useCallback(
-    (clientX: number, clientY: number) => {
-      const container = containerRef.current;
-      if (!container) return;
-      const rect = container.getBoundingClientRect();
-      if (isHorizontal) {
-        if (rect.width <= 0) return;
-        const pct = ((clientX - rect.left) / rect.width) * 100;
-        onChangeSize(clampSplitPercent(pct, minPercent, maxPercent));
-      } else {
-        if (rect.height <= 0) return;
-        const pct = ((clientY - rect.top) / rect.height) * 100;
-        onChangeSize(clampSplitPercent(pct, minPercent, maxPercent));
-      }
-    },
-    [isHorizontal, minPercent, maxPercent, onChangeSize]
-  );
+  const startDrag = (event: PointerEvent<HTMLDivElement>) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    event.preventDefault();
+    const divider = event.currentTarget;
+    const rect = divider.getBoundingClientRect();
+    const offset = isHorizontal ? event.clientX - rect.left : event.clientY - rect.top;
+    drag.current = { pointerId: event.pointerId, offset };
+    divider.setPointerCapture(event.pointerId);
+    divider.focus({ preventScroll: true });
+    setIsDragging(true);
+  };
 
-  useEffect(() => {
-    if (!isDragging) return;
+  const moveDivider = (event: PointerEvent<HTMLDivElement>) => {
+    const active = drag.current;
+    const container = containerRef.current;
+    if (!active || active.pointerId !== event.pointerId || !container) return;
+    const rect = container.getBoundingClientRect();
+    const size = isHorizontal ? rect.width : rect.height;
+    const position = isHorizontal ? event.clientX - rect.left : event.clientY - rect.top;
+    if (size > 0) onChangeSize(clampSplitPercent((position - active.offset) / size * 100, minPercent, maxPercent));
+  };
 
-    const handlePointerMove = (event: PointerEvent) => {
-      updateFromPointer(event.clientX, event.clientY);
-    };
+  const stopDrag = (event: PointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pointerId !== event.pointerId) return;
+    drag.current = null;
+    setIsDragging(false);
+  };
 
-    const handlePointerUp = () => {
-      setIsDragging(false);
-    };
-
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerUp);
-
-    return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerUp);
-    };
-  }, [isDragging, updateFromPointer]);
-
-  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = event.shiftKey ? 8 : 2;
     if (isHorizontal) {
       if (event.key === 'ArrowLeft') {
@@ -116,16 +106,17 @@ export function SplitPane({
         aria-valuemin={minPercent}
         aria-valuemax={maxPercent}
         aria-valuenow={Math.round(sizePercent)}
-        onPointerDown={(e) => {
-          e.preventDefault();
-          setIsDragging(true);
-        }}
+        onPointerDown={startDrag}
+        onPointerMove={moveDivider}
+        onPointerUp={stopDrag}
+        onPointerCancel={stopDrag}
+        onLostPointerCapture={stopDrag}
         onKeyDown={handleKeyDown}
-        onDoubleClick={() => onChangeSize(isHorizontal ? 50 : 66)}
-        className={`group relative z-20 flex shrink-0 items-center justify-center bg-slate-200 dark:bg-[#1C212B] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+        onDoubleClick={() => onChangeSize(resetPercent ?? (isHorizontal ? 50 : 66))}
+        className={`group relative z-20 flex shrink-0 items-center justify-center touch-none bg-slate-200 dark:bg-[#1C212B] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
           isHorizontal
-            ? 'w-[5px] cursor-col-resize hover:bg-sky-500/70'
-            : 'h-[5px] cursor-row-resize hover:bg-sky-500/70'
+            ? 'split-divider-x w-[5px] cursor-col-resize hover:bg-sky-500/70'
+            : 'split-divider-y h-[5px] cursor-row-resize hover:bg-sky-500/70'
         } ${isDragging ? 'bg-sky-500' : ''}`}
       >
         <div
@@ -136,15 +127,6 @@ export function SplitPane({
       </div>
 
       <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">{second}</div>
-
-      {/* Shield prevents tldraw canvas or Monaco editor from hijacking mouse events while dragging */}
-      {isDragging && (
-        <div
-          className={`fixed inset-0 z-50 ${
-            isHorizontal ? 'cursor-col-resize' : 'cursor-row-resize'
-          }`}
-        />
-      )}
     </div>
   );
 }

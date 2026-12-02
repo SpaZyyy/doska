@@ -1,24 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Tldraw,
+  react,
   type Editor,
   type TLRecord,
+  type TLUiOverrides,
 } from 'tldraw';
 import 'tldraw/tldraw.css';
 import { Minus, Plus } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type {
-  BoardCursorBroadcast,
   BoardRecordsDiff,
-  RoomParticipant,
   RoomTheme,
 } from '../../shared/protocol';
-import {
-  pagePointToViewportOffset,
-  stepCursorSmoothing,
-  updateCursorTarget,
-  type SmoothedCursorState,
-} from '../utils/cursorSmoothing';
+import { PeerPointers, usePointerPresence } from './PeerPointers';
+import type { PointerPoint } from '../utils/cursorSmoothing';
 import { computeZoomedCamera } from '../utils/splitMath';
 
 interface WhiteboardProps {
@@ -27,16 +23,13 @@ interface WhiteboardProps {
   theme: RoomTheme;
   initialRecords: Record<string, unknown> | null;
   initialRecordsVersion: number;
-  participants: RoomParticipant[];
-  selfSocketId: string | null;
 }
 
-interface VisiblePeerCursor {
-  socketId: string;
-  color: string;
-}
-
-const CURSOR_EMIT_INTERVAL_MS = 20;
+const boardShortcuts: TLUiOverrides = {
+  actions(_editor, actions) {
+    return { ...actions, redo: { ...actions.redo, kbd: '$!z,ctrl+y' } };
+  },
+};
 
 function mergeDiffs(target: BoardRecordsDiff, incoming: BoardRecordsDiff): void {
   for (const [id, rec] of Object.entries(incoming.added)) {
@@ -130,15 +123,12 @@ export function Whiteboard({
   theme,
   initialRecords,
   initialRecordsVersion,
-  participants,
-  selfSocketId,
 }: WhiteboardProps) {
   const containerRef = useRef<HTMLElement | null>(null);
   const editorRef = useRef<Editor | null>(null);
   const socketRef = useRef<Socket | null>(socket);
   const roomIdRef = useRef(roomId);
   const themeRef = useRef<RoomTheme>(theme);
-  const selfSocketIdRef = useRef<string | null>(selfSocketId);
   const unsubscribeStoreRef = useRef<(() => void) | null>(null);
   const unsubscribeCameraRef = useRef<(() => void) | null>(null);
   const pendingOutboundRef = useRef<BoardRecordsDiff>(createEmptyDiff());
@@ -146,24 +136,12 @@ export function Whiteboard({
   const bufferedRemoteDiffsRef = useRef<BoardRecordsDiff[]>([]);
   const lastAppliedVersionRef = useRef<number>(0);
 
-  // High-frequency sender throttle + trailing flush refs
-  const lastCursorSentAtRef = useRef<number>(0);
-  const cursorTrailTimerRef = useRef<number | null>(null);
-  const queuedCursorPointRef = useRef<{ x: number; y: number } | null>(null);
-
-  // Receiver-side smooth rAF cursor interpolation state (zero React re-renders during motion)
-  const peerCursorsRef = useRef<Map<string, SmoothedCursorState>>(new Map());
-  const cursorNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const rafIdRef = useRef<number | null>(null);
-  const lastRafTimeRef = useRef<number>(0);
-  const [visiblePeerCursors, setVisiblePeerCursors] = useState<VisiblePeerCursor[]>([]);
-
+  const [mountedEditor, setMountedEditor] = useState<Editor | null>(null);
   const [zoomPercent, setZoomPercent] = useState<number>(100);
 
   socketRef.current = socket;
   roomIdRef.current = roomId;
   themeRef.current = theme;
-  selfSocketIdRef.current = selfSocketId;
 
   const flushOutbound = useCallback(() => {
     if (flushTimerRef.current !== null) {
@@ -181,74 +159,27 @@ export function Whiteboard({
     });
   }, []);
 
-  const syncVisiblePeerList = useCallback(() => {
-    const next: VisiblePeerCursor[] = [];
-    for (const [socketId, state] of peerCursorsRef.current.entries()) {
-      if (state.visible && state.initialized) {
-        next.push({ socketId, color: state.color });
-      }
-    }
-    setVisiblePeerCursors((prev) => {
-      if (
-        prev.length === next.length &&
-        prev.every((item, idx) => item.socketId === next[idx].socketId && item.color === next[idx].color)
-      ) {
-        return prev;
-      }
-      return next;
-    });
-  }, []);
-
-  const applyPeerCursorTransform = useCallback((socketId: string, state: SmoothedCursorState) => {
-    const node = cursorNodesRef.current.get(socketId);
+  const locatePointer = useCallback((point: PointerPoint, target: EventTarget) => {
     const editor = editorRef.current;
-    if (!node || !editor) return;
-
-    const samePage = state.pageId === editor.getCurrentPageId();
-    if (!state.visible || !state.initialized || !samePage) {
-      node.style.opacity = '0';
-      return;
-    }
-
-    const camera = editor.getCamera();
-    const pos = pagePointToViewportOffset(state.currentX, state.currentY, camera);
-    node.style.opacity = '1';
-    node.style.transform = `translate3d(${pos.x.toFixed(2)}px, ${pos.y.toFixed(2)}px, 0)`;
+    if (!editor || !(target instanceof Element) || !target.closest('.tl-canvas')) return null;
+    const bounds = editor.getViewportScreenBounds();
+    if (point.x < bounds.x || point.y < bounds.y || point.x >= bounds.maxX || point.y >= bounds.maxY) return null;
+    const { x, y } = editor.screenToPage(point);
+    return { x, y, pageId: editor.getCurrentPageId() };
   }, []);
-
-  const syncAllCursorTransforms = useCallback(() => {
-    for (const [socketId, state] of peerCursorsRef.current.entries()) {
-      applyPeerCursorTransform(socketId, state);
-    }
-  }, [applyPeerCursorTransform]);
-
-  const ensureAnimationLoop = useCallback(() => {
-    if (rafIdRef.current !== null) return;
-    lastRafTimeRef.current = performance.now();
-
-    const tick = (now: number) => {
-      const dtSeconds = (now - lastRafTimeRef.current) / 1000;
-      lastRafTimeRef.current = now;
-
-      let anyMoving = false;
-      for (const [socketId, state] of peerCursorsRef.current.entries()) {
-        if (!state.visible || !state.initialized) continue;
-        const { settled } = stepCursorSmoothing(state, dtSeconds);
-        applyPeerCursorTransform(socketId, state);
-        if (!settled) {
-          anyMoving = true;
-        }
-      }
-
-      if (anyMoving) {
-        rafIdRef.current = window.requestAnimationFrame(tick);
-      } else {
-        rafIdRef.current = null;
-      }
-    };
-
-    rafIdRef.current = window.requestAnimationFrame(tick);
-  }, [applyPeerCursorTransform]);
+  const pointerHandlers = usePointerPresence({ socket, roomId, surface: 'board' }, locatePointer);
+  const projectPointer = ({ x, y, pageId }: PointerPoint & { pageId: string }) => {
+    const editor = editorRef.current;
+    return editor?.getCurrentPageId() === pageId ? editor.pageToViewport({ x, y }) : null;
+  };
+  const subscribeProjection = useCallback((repaint: () => void) => {
+    if (!mountedEditor) return;
+    return react('project board pointers', () => {
+      mountedEditor.getCamera();
+      mountedEditor.getCurrentPageId();
+      repaint();
+    });
+  }, [mountedEditor]);
 
   // Sync synchronized room theme directly into tldraw user preferences
   useEffect(() => {
@@ -281,14 +212,13 @@ export function Whiteboard({
 
       editor.setCamera(nextCamera, { immediate: true });
       setZoomPercent(Math.round(nextCamera.z * 100));
-      syncAllCursorTransforms();
     };
 
     host.addEventListener('wheel', handleWheel, { passive: false, capture: true });
     return () => {
       host.removeEventListener('wheel', handleWheel, { capture: true });
     };
-  }, [syncAllCursorTransforms]);
+  }, []);
 
   // Blur tldraw whenever the user clicks or focuses outside the whiteboard (e.g. Monaco editor or name input)
   // so whiteboard keyboard shortcuts like 'o', 'r', 'd', 't' never intercept code typing.
@@ -299,7 +229,7 @@ export function Whiteboard({
       if (!host || !editor) return;
       if (target instanceof Node && !host.contains(target)) {
         if (editor.getInstanceState().isFocused) {
-          editor.blur();
+          editor.blur({ blurContainer: false });
         }
       }
     };
@@ -330,55 +260,6 @@ export function Whiteboard({
     lastAppliedVersionRef.current = initialRecordsVersion;
   }, [initialRecords, initialRecordsVersion]);
 
-  // Seed initial visible peer cursors, keep colors synced, and prune departed peers
-  // without overwriting live smoothed positions on unrelated participant updates.
-  useEffect(() => {
-    const activePeerIds = new Set<string>();
-    const now = performance.now();
-    let changedList = false;
-
-    for (const participant of participants) {
-      if (participant.socketId === selfSocketId) continue;
-      activePeerIds.add(participant.socketId);
-
-      const existing = peerCursorsRef.current.get(participant.socketId);
-      if (existing) {
-        if (existing.color !== participant.color) {
-          existing.color = participant.color;
-          changedList = true;
-        }
-      } else if (participant.boardCursor?.visible) {
-        const seeded = updateCursorTarget(
-          undefined,
-          {
-            x: participant.boardCursor.x,
-            y: participant.boardCursor.y,
-            pageId: participant.boardCursor.pageId || 'page:page',
-            color: participant.color,
-            visible: true,
-          },
-          now
-        );
-        peerCursorsRef.current.set(participant.socketId, seeded);
-        changedList = true;
-      }
-    }
-
-    for (const socketId of Array.from(peerCursorsRef.current.keys())) {
-      if (!activePeerIds.has(socketId)) {
-        peerCursorsRef.current.delete(socketId);
-        cursorNodesRef.current.delete(socketId);
-        changedList = true;
-      }
-    }
-
-    if (changedList) {
-      syncVisiblePeerList();
-      syncAllCursorTransforms();
-    }
-  }, [participants, selfSocketId, syncAllCursorTransforms, syncVisiblePeerList]);
-
-  // Listen for incoming remote board diffs, remote cursors, and disconnects over Socket.io
   useEffect(() => {
     if (!socket) return;
 
@@ -395,70 +276,16 @@ export function Whiteboard({
       applyDiffToEditor(editor, payload.changes);
     };
 
-    const handleBoardCursor = (payload: BoardCursorBroadcast) => {
-      if (!payload || payload.roomId !== roomIdRef.current) return;
-      if (payload.socketId === selfSocketIdRef.current) return;
-
-      const prev = peerCursorsRef.current.get(payload.socketId);
-      const next = updateCursorTarget(
-        prev,
-        {
-          x: payload.cursor.x,
-          y: payload.cursor.y,
-          pageId: payload.cursor.pageId || editorRef.current?.getCurrentPageId() || 'page:page',
-          color: payload.color,
-          visible: payload.cursor.visible,
-        },
-        performance.now()
-      );
-
-      peerCursorsRef.current.set(payload.socketId, next);
-
-      const visibilityOrColorChanged =
-        !prev || prev.visible !== next.visible || prev.color !== next.color;
-      if (visibilityOrColorChanged) {
-        syncVisiblePeerList();
-      }
-
-      if (next.visible) {
-        applyPeerCursorTransform(payload.socketId, next);
-        ensureAnimationLoop();
-      }
-    };
-
-    const handleUserLeft = (payload: { roomId?: string; socketId?: string }) => {
-      if (!payload?.socketId) return;
-      if (payload.roomId && payload.roomId !== roomIdRef.current) return;
-      if (peerCursorsRef.current.delete(payload.socketId)) {
-        cursorNodesRef.current.delete(payload.socketId);
-        syncVisiblePeerList();
-      }
-    };
-
     socket.on('board-change', handleBoardChange);
-    socket.on('board-cursor', handleBoardCursor);
-    socket.on('user-left', handleUserLeft);
-    return () => {
-      socket.off('board-change', handleBoardChange);
-      socket.off('board-cursor', handleBoardCursor);
-      socket.off('user-left', handleUserLeft);
-    };
-  }, [applyPeerCursorTransform, ensureAnimationLoop, socket, syncVisiblePeerList]);
+    return () => { socket.off('board-change', handleBoardChange); };
+  }, [socket]);
 
-  // Cleanup store listeners, flush timers & animation loop on unmount
+  // Cleanup board store listeners and pending document changes on unmount
   useEffect(() => {
     return () => {
       if (flushTimerRef.current !== null) {
         window.clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
-      }
-      if (cursorTrailTimerRef.current !== null) {
-        window.clearTimeout(cursorTrailTimerRef.current);
-        cursorTrailTimerRef.current = null;
-      }
-      if (rafIdRef.current !== null) {
-        window.cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
       }
       unsubscribeStoreRef.current?.();
       unsubscribeStoreRef.current = null;
@@ -471,6 +298,7 @@ export function Whiteboard({
   const handleMount = useCallback(
     (editor: Editor) => {
       editorRef.current = editor;
+      setMountedEditor(editor);
       editor.user.updateUserPreferences({ colorScheme: themeRef.current, locale: 'ru' });
       setZoomPercent(Math.round(editor.getZoomLevel() * 100));
 
@@ -486,14 +314,11 @@ export function Whiteboard({
         bufferedRemoteDiffsRef.current = [];
       }
 
-      syncAllCursorTransforms();
-
       unsubscribeCameraRef.current?.();
       unsubscribeCameraRef.current = editor.store.listen(
         () => {
           const pct = Math.round(editor.getZoomLevel() * 100);
           setZoomPercent((prev) => (prev === pct ? prev : pct));
-          syncAllCursorTransforms();
         },
         { scope: 'session' }
       );
@@ -517,83 +342,15 @@ export function Whiteboard({
         { source: 'user', scope: 'document' }
       );
     },
-    [flushOutbound, initialRecords, initialRecordsVersion, syncAllCursorTransforms]
+    [flushOutbound, initialRecords, initialRecordsVersion]
   );
 
-  const emitBoardCursorPoint = useCallback((clientX: number, clientY: number) => {
+  const focusBoard = (target: EventTarget) => {
     const editor = editorRef.current;
-    const sock = socketRef.current;
-    if (!editor || !sock) return;
-
-    const pagePoint = editor.screenToPage({ x: clientX, y: clientY });
-    sock.volatile.emit('board-cursor', {
-      roomId: roomIdRef.current,
-      x: pagePoint.x,
-      y: pagePoint.y,
-      pageId: editor.getCurrentPageId(),
-      visible: true,
-    });
-  }, []);
-
-  const handlePointerMove = useCallback(
-    (event: React.PointerEvent<HTMLElement>) => {
-      if (!editorRef.current || !socketRef.current) return;
-
-      const now = performance.now();
-      const elapsed = now - lastCursorSentAtRef.current;
-
-      if (elapsed >= CURSOR_EMIT_INTERVAL_MS) {
-        if (cursorTrailTimerRef.current !== null) {
-          window.clearTimeout(cursorTrailTimerRef.current);
-          cursorTrailTimerRef.current = null;
-        }
-        queuedCursorPointRef.current = null;
-        lastCursorSentAtRef.current = now;
-        emitBoardCursorPoint(event.clientX, event.clientY);
-        return;
-      }
-
-      queuedCursorPointRef.current = { x: event.clientX, y: event.clientY };
-      if (cursorTrailTimerRef.current === null) {
-        cursorTrailTimerRef.current = window.setTimeout(() => {
-          cursorTrailTimerRef.current = null;
-          const queued = queuedCursorPointRef.current;
-          queuedCursorPointRef.current = null;
-          if (!queued) return;
-          lastCursorSentAtRef.current = performance.now();
-          emitBoardCursorPoint(queued.x, queued.y);
-        }, CURSOR_EMIT_INTERVAL_MS - elapsed);
-      }
-    },
-    [emitBoardCursorPoint]
-  );
-
-  const handlePointerLeave = useCallback(() => {
-    if (cursorTrailTimerRef.current !== null) {
-      window.clearTimeout(cursorTrailTimerRef.current);
-      cursorTrailTimerRef.current = null;
+    if (editor && target instanceof Node && containerRef.current?.contains(target)) {
+      editor.focus({ focusContainer: false });
     }
-    queuedCursorPointRef.current = null;
-
-    const editor = editorRef.current;
-    const sock = socketRef.current;
-    if (!editor || !sock) return;
-
-    sock.emit('board-cursor', {
-      roomId: roomIdRef.current,
-      x: 0,
-      y: 0,
-      pageId: editor.getCurrentPageId(),
-      visible: false,
-    });
-  }, []);
-
-  const handlePointerDownInside = useCallback(() => {
-    const editor = editorRef.current;
-    if (editor && !editor.getInstanceState().isFocused) {
-      editor.focus();
-    }
-  }, []);
+  };
 
   const handleZoomOut = () => {
     const editor = editorRef.current;
@@ -618,66 +375,35 @@ export function Whiteboard({
       ref={containerRef}
       aria-label="Интерактивная доска"
       data-testid="whiteboard-pane"
-      onPointerDown={handlePointerDownInside}
-      onPointerMoveCapture={handlePointerMove}
-      onPointerLeave={handlePointerLeave}
+      {...pointerHandlers}
+      onPointerDownCapture={(event) => {
+        focusBoard(event.target);
+        pointerHandlers.onPointerDownCapture(event);
+      }}
+      onFocusCapture={(event) => focusBoard(event.target)}
       className="whiteboard-host h-full w-full bg-[#F9FAFB] dark:bg-[#101216]"
     >
       <Tldraw
         onMount={handleMount}
+        overrides={boardShortcuts}
         autoFocus={false}
         licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY}
       />
 
-      {/* Smooth 60/120fps GPU-composited remote peer cursors (clean colored pointer only) */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-25 overflow-hidden"
-      >
-        {visiblePeerCursors.map((peer) => (
-          <div
-            key={peer.socketId}
-            data-testid="remote-board-cursor"
-            data-peer-id={peer.socketId}
-            ref={(node) => {
-              if (node) {
-                cursorNodesRef.current.set(peer.socketId, node);
-                const state = peerCursorsRef.current.get(peer.socketId);
-                if (state) {
-                  applyPeerCursorTransform(peer.socketId, state);
-                }
-              } else {
-                cursorNodesRef.current.delete(peer.socketId);
-              }
-            }}
-            className="absolute left-0 top-0 will-change-transform"
-            style={{ opacity: 0 }}
-          >
-            <svg
-              width="22"
-              height="22"
-              viewBox="-2 -2 24 24"
-              fill="none"
-              className="-ml-0.5 -mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]"
-            >
-              <path
-                d="M0 0L15.6 10.6L8.7 11.7L5.6 18.2L0 0Z"
-                fill={peer.color}
-                stroke="#FFFFFF"
-                strokeWidth="1.6"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-        ))}
-      </div>
+      <PeerPointers
+        socket={socket}
+        roomId={roomId}
+        surface="board"
+        project={projectPointer}
+        subscribeProjection={subscribeProjection}
+      />
 
       {/* Minimalist floating zoom bar (Ctrl + wheel or buttons) */}
       <div
         role="group"
         aria-label="Масштаб доски"
         onPointerDown={(e) => e.stopPropagation()}
-        className="absolute bottom-2.5 right-2.5 z-30 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white/95 p-1 text-slate-700 shadow-sm backdrop-blur dark:border-white/12 dark:bg-[#1A1E26]/95 dark:text-[#E6EDF3]"
+        className="board-zoom absolute bottom-2.5 right-2.5 z-30 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white/95 p-1 text-slate-700 shadow-sm backdrop-blur dark:border-white/12 dark:bg-[#1A1E26]/95 dark:text-[#E6EDF3]"
       >
         <button
           type="button"

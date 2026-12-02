@@ -1,9 +1,12 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Socket } from 'socket.io-client';
 import Editor, { loader, type OnMount } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import { Download, FileCode2, Play, Square } from 'lucide-react';
 import type { RoomParticipant, RoomTheme } from '../../shared/protocol';
+import { PeerPointers, usePointerPresence } from './PeerPointers';
+import type { PointerPoint } from '../utils/cursorSmoothing';
 
 // Configure Monaco locally so it loads offline without external CDN requests
 if (typeof self !== 'undefined') {
@@ -16,6 +19,7 @@ if (typeof self !== 'undefined') {
 loader.config({ monaco });
 
 interface CodeEditorProps {
+  socket: Socket | null;
   code: string;
   roomId: string;
   theme: RoomTheme;
@@ -28,66 +32,31 @@ interface CodeEditorProps {
   onStopCode: () => void;
 }
 
-function toSafeCssToken(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+interface PeerCaret extends monaco.editor.IContentWidget {
+  element: HTMLSpanElement;
+  position: monaco.IPosition;
 }
 
-/**
- * Computes a minimal single-range edit between current and next text
- * so remote updates preserve the local user's cursor as closely as possible.
- */
-function applyMinimalRemoteEdit(
-  editor: monaco.editor.IStandaloneCodeEditor,
-  nextCode: string
-): void {
-  const model = editor.getModel();
-  if (!model) return;
-
-  const current = model.getValue();
-  if (current === nextCode) return;
-
-  const selection = editor.getSelection();
-
-  let prefixLen = 0;
-  const minLen = Math.min(current.length, nextCode.length);
-  while (prefixLen < minLen && current.charCodeAt(prefixLen) === nextCode.charCodeAt(prefixLen)) {
-    prefixLen++;
-  }
-
-  let currentEnd = current.length;
-  let nextEnd = nextCode.length;
-  while (
-    currentEnd > prefixLen &&
-    nextEnd > prefixLen &&
-    current.charCodeAt(currentEnd - 1) === nextCode.charCodeAt(nextEnd - 1)
-  ) {
-    currentEnd--;
-    nextEnd--;
-  }
-
-  const startPos = model.getPositionAt(prefixLen);
-  const endPos = model.getPositionAt(currentEnd);
-  const replacement = nextCode.slice(prefixLen, nextEnd);
-
-  model.pushEditOperations(
-    selection ? [selection] : [],
-    [
-      {
-        range: new monaco.Range(
-          startPos.lineNumber,
-          startPos.column,
-          endPos.lineNumber,
-          endPos.column
-        ),
-        text: replacement,
-        forceMoveMarkers: true,
-      },
-    ],
-    () => (selection ? [selection] : null)
-  );
+function createPeerCaret(socketId: string, position: monaco.IPosition): PeerCaret {
+  const element = document.createElement('span');
+  element.className = 'peer-text-caret';
+  element.setAttribute('aria-hidden', 'true');
+  return {
+    element,
+    position,
+    getId: () => `peer-caret-${socketId}`,
+    getDomNode: () => element,
+    getPosition() {
+      return {
+        position: this.position,
+        preference: [monaco.editor.ContentWidgetPositionPreference.EXACT],
+      };
+    },
+  };
 }
 
 export function CodeEditor({
+  socket,
   code,
   roomId,
   theme,
@@ -101,13 +70,14 @@ export function CodeEditor({
 }: CodeEditorProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-  const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const editorSurfaceRef = useRef<HTMLDivElement>(null);
+  const [mountedEditor, setMountedEditor] = useState<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const caretsRef = useRef(new Map<string, PeerCaret>());
   const isRemoteUpdateRef = useRef(false);
   const lastAppliedSyncVersionRef = useRef<number>(remoteSyncVersion);
   const latestCodePropRef = useRef<string>(code);
   const onRunCodeRef = useRef(onRunCode);
   const onLocalCursorChangeRef = useRef(onLocalCursorChange);
-  const lastCursorSentAtRef = useRef<number>(0);
 
   latestCodePropRef.current = code;
   onRunCodeRef.current = onRunCode;
@@ -130,6 +100,27 @@ export function CodeEditor({
       el.removeEventListener('keyup', stopNative);
       el.removeEventListener('keypress', stopNative);
     };
+  }, []);
+
+  const locatePointer = useCallback(({ x, y }: PointerPoint) => {
+    const bounds = editorSurfaceRef.current?.getBoundingClientRect();
+    if (!bounds || !bounds.width || !bounds.height ||
+      x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom) {
+      return null;
+    }
+    return { x: (x - bounds.left) / bounds.width, y: (y - bounds.top) / bounds.height, pageId: 'editor' };
+  }, []);
+  const pointerHandlers = usePointerPresence({ socket, roomId, surface: 'editor' }, locatePointer);
+  const projectPointer = ({ x, y }: PointerPoint) => {
+    const surface = editorSurfaceRef.current;
+    return surface ? { x: x * surface.clientWidth, y: y * surface.clientHeight } : null;
+  };
+  const subscribeProjection = useCallback((repaint: () => void) => {
+    const surface = editorSurfaceRef.current;
+    if (!surface) return;
+    const observer = new ResizeObserver(repaint);
+    observer.observe(surface);
+    return () => observer.disconnect();
   }, []);
 
   // Re-measure Monaco font metrics whenever async web fonts (JetBrains Mono) finish loading.
@@ -170,63 +161,51 @@ export function CodeEditor({
 
     isRemoteUpdateRef.current = true;
     try {
-      applyMinimalRemoteEdit(editor, nextCode);
+      // The room synchronizes whole documents. Reset history when a peer
+      // changes the document so undo never replays edits at obsolete offsets.
+      const view = editor.saveViewState();
+      editor.setValue(nextCode);
+      if (view) editor.restoreViewState(view);
     } finally {
       isRemoteUpdateRef.current = false;
     }
   }, [remoteSyncVersion]);
 
-  // Clean colored caret only (no obstructing floating username tag over code lines)
-  const remoteCursorStyles = useMemo(() => {
-    return remotePeers
-      .filter((peer) => peer.editorCursor !== null)
-      .map((peer) => {
-        const cls = `remote-caret-${toSafeCssToken(peer.socketId)}`;
-        const safeColor = /^#[0-9A-Fa-f]{6}$/.test(peer.color) ? peer.color : '#0EA5E9';
-        return `
-          .${cls} {
-            border-left: 2px solid ${safeColor};
-            margin-left: -1px;
-            pointer-events: none;
-          }
-        `;
-      })
-      .join('\n');
-  }, [remotePeers]);
-
-  // Render remote peers' live cursors in Monaco via decorations
   useEffect(() => {
-    const editor = editorRef.current;
-    const collection = decorationsRef.current;
-    if (!editor || !collection) return;
-    const model = editor.getModel();
+    if (!mountedEditor) return;
+    const model = mountedEditor.getModel();
     if (!model) return;
 
-    const lineCount = model.getLineCount();
-    const nextDecorations: monaco.editor.IModelDeltaDecoration[] = [];
-
+    const carets = caretsRef.current;
+    const activeIds = new Set<string>();
     for (const peer of remotePeers) {
       if (!peer.editorCursor) continue;
-      const line = Math.min(Math.max(1, peer.editorCursor.lineNumber), lineCount);
-      const maxCol = model.getLineMaxColumn(line);
-      const col = Math.min(Math.max(1, peer.editorCursor.column), maxCol);
-      const cls = `remote-caret-${toSafeCssToken(peer.socketId)}`;
-
-      nextDecorations.push({
-        range: new monaco.Range(line, col, line, col),
-        options: {
-          className: cls,
-          stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
-        },
-      });
+      const position = model.validatePosition(peer.editorCursor);
+      activeIds.add(peer.socketId);
+      let caret = carets.get(peer.socketId);
+      if (!caret) {
+        caret = createPeerCaret(peer.socketId, position);
+        carets.set(peer.socketId, caret);
+        mountedEditor.addContentWidget(caret);
+      } else {
+        caret.position = position;
+        mountedEditor.layoutContentWidget(caret);
+      }
+      caret.element.title = peer.name;
+      caret.element.style.setProperty('--peer-color', peer.color);
+      caret.element.style.height = `${mountedEditor.getOption(monaco.editor.EditorOption.lineHeight)}px`;
     }
-
-    collection.set(nextDecorations);
-  }, [remotePeers, code]);
+    for (const [id, caret] of carets) {
+      if (activeIds.has(id)) continue;
+      mountedEditor.removeContentWidget(caret);
+      carets.delete(id);
+    }
+  }, [code, mountedEditor, remotePeers]);
 
   const handleMount: OnMount = (editor, monacoInstance) => {
     editorRef.current = editor;
-    decorationsRef.current = editor.createDecorationsCollection([]);
+    caretsRef.current = new Map();
+    setMountedEditor(editor);
 
     if (editor.getValue() !== latestCodePropRef.current) {
       isRemoteUpdateRef.current = true;
@@ -249,48 +228,14 @@ export function CodeEditor({
       onRunCodeRef.current();
     });
 
-    let pendingCursorTimer: number | null = null;
-    let queuedCursor: { lineNumber: number; column: number } | null = null;
-
-    editor.onDidChangeCursorPosition((event) => {
-      const nextPos = {
-        lineNumber: event.position.lineNumber,
-        column: event.position.column,
-      };
-      const now = performance.now();
-      const elapsed = now - lastCursorSentAtRef.current;
-
-      if (elapsed >= 16) {
-        if (pendingCursorTimer !== null) {
-          window.clearTimeout(pendingCursorTimer);
-          pendingCursorTimer = null;
-        }
-        queuedCursor = null;
-        lastCursorSentAtRef.current = now;
-        onLocalCursorChangeRef.current(nextPos);
-        return;
-      }
-
-      queuedCursor = nextPos;
-      if (pendingCursorTimer === null) {
-        pendingCursorTimer = window.setTimeout(() => {
-          pendingCursorTimer = null;
-          if (!queuedCursor) return;
-          lastCursorSentAtRef.current = performance.now();
-          onLocalCursorChangeRef.current(queuedCursor);
-          queuedCursor = null;
-        }, 16 - elapsed);
-      }
-    });
-
-    editor.onDidBlurEditorText(() => {
-      if (pendingCursorTimer !== null) {
-        window.clearTimeout(pendingCursorTimer);
-        pendingCursorTimer = null;
-      }
-      queuedCursor = null;
-      onLocalCursorChangeRef.current(null);
-    });
+    const publishCaret = () => {
+      if (isRemoteUpdateRef.current || !editor.hasTextFocus()) return;
+      const position = editor.getPosition();
+      if (position) onLocalCursorChangeRef.current(position);
+    };
+    editor.onDidFocusEditorText(publishCaret);
+    editor.onDidChangeCursorPosition(publishCaret);
+    editor.onDidBlurEditorText(() => onLocalCursorChangeRef.current(null));
   };
 
   const handleChange = (value: string | undefined) => {
@@ -311,24 +256,16 @@ export function CodeEditor({
     URL.revokeObjectURL(url);
   };
 
-  const stopKeyPropagation = (event: React.KeyboardEvent<HTMLElement>) => {
-    event.stopPropagation();
-  };
-
   return (
     <section
       ref={sectionRef}
       aria-label="Редактор кода Python"
       data-testid="code-editor-pane"
-      onKeyDown={stopKeyPropagation}
-      onKeyUp={stopKeyPropagation}
-      onKeyPress={stopKeyPropagation}
-      className="flex h-full w-full flex-col bg-white dark:bg-[#1E1E1E]"
+      className="code-editor flex h-full w-full flex-col bg-white dark:bg-[#1E1E1E]"
     >
-      {remoteCursorStyles && <style>{remoteCursorStyles}</style>}
 
       {/* Editor toolbar */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-3.5 dark:border-white/10 dark:bg-[#161920]">
+      <div className="editor-toolbar flex h-11 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2 sm:px-3.5 dark:border-white/10 dark:bg-[#161920]">
         <div className="flex min-w-0 items-center gap-2 text-xs font-medium text-slate-800 dark:text-[#E6EDF3] whitespace-nowrap shrink-0">
           <FileCode2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
           <span className="font-mono">main.py</span>
@@ -343,34 +280,36 @@ export function CodeEditor({
             className="flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 dark:border-white/12 dark:bg-white/5 dark:text-[#D5DFEE] dark:hover:bg-white/10 dark:hover:text-white whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Экспорт .py</span>
+            <span className="editor-action-label">Экспорт .py</span>
           </button>
 
           {isRunning ? (
             <button
               type="button"
               onClick={onStopCode}
+              aria-label="Остановить код"
               className="flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 dark:bg-rose-500/15 dark:text-rose-200 dark:hover:bg-rose-500/25 whitespace-nowrap shrink-0"
             >
               <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-              <span>Остановить</span>
+              <span className="editor-action-label">Остановить</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={onRunCode}
+              aria-label="Запустить код"
               title="Запустить Python (Ctrl+Enter)"
               className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 active:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 whitespace-nowrap shrink-0"
             >
               <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-              <span>Запустить код</span>
+              <span className="editor-action-label">Запустить код</span>
             </button>
           )}
         </div>
       </div>
 
       {/* Monaco Editor surface */}
-      <div className="relative min-h-0 flex-1">
+      <div ref={editorSurfaceRef} {...pointerHandlers} className="relative isolate min-h-0 flex-1">
         <Editor
           defaultLanguage="python"
           language="python"
@@ -400,6 +339,13 @@ export function CodeEditor({
             renderLineHighlight: 'all',
             bracketPairColorization: { enabled: true },
           }}
+        />
+        <PeerPointers
+          socket={socket}
+          roomId={roomId}
+          surface="editor"
+          project={projectPointer}
+          subscribeProjection={subscribeProjection}
         />
       </div>
     </section>

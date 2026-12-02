@@ -14,7 +14,11 @@ export interface BoardRecordsDiff {
   removed: Record<string, unknown>;
 }
 
+export type PointerSurface = 'board' | 'editor';
+
 export interface BoardCursorState {
+  surface?: PointerSurface;
+  sampleTime?: number;
   x: number;
   y: number;
   pageId: string;

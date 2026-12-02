@@ -8,6 +8,7 @@ import {
   type EditorCursorBroadcast,
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
+  type PointerSurface,
   type RoomUsersPayload,
   type TerminalEntry,
   type TerminalOutputPayload,
@@ -106,7 +107,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
 
       broadcastUsers(currentRoomId);
 
-      // Re-broadcast latest board cursor so peers immediately see the renamed label
+      // Refresh the label next to the participant's current pointer.
       if (updated.boardCursor) {
         const cursorBroadcast: BoardCursorBroadcast = {
           roomId: currentRoomId,
@@ -135,11 +136,13 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
 
     socket.on('board-cursor', (payload: unknown) => {
       if (!currentRoomId || !payload || typeof payload !== 'object') return;
-      const { x, y, pageId, visible } = payload as {
+      const { x, y, pageId, visible, surface, sampleTime } = payload as {
         x?: unknown;
         y?: unknown;
         pageId?: unknown;
         visible?: unknown;
+        surface?: unknown;
+        sampleTime?: unknown;
       };
 
       if (
@@ -151,10 +154,18 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
         return;
       }
 
+      const pointerSurface: PointerSurface = surface === 'editor' ? 'editor' : 'board';
+      if (pointerSurface === 'editor' && (x < 0 || x > 1 || y < 0 || y > 1)) return;
       const cursor = {
         x,
         y,
-        pageId: typeof pageId === 'string' && pageId.length <= 64 ? pageId : 'page:page',
+        surface: pointerSurface,
+        sampleTime: typeof sampleTime === 'number' && Number.isFinite(sampleTime) && sampleTime >= 0
+          ? sampleTime
+          : undefined,
+        pageId: pointerSurface === 'editor'
+          ? 'editor'
+          : (typeof pageId === 'string' && pageId.length <= 64 ? pageId : 'page:page'),
         visible: visible !== false,
         lastActivityTimestamp: Date.now(),
       };
@@ -170,11 +181,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
         color: participant.color,
         cursor,
       };
-      if (cursor.visible) {
-        socket.volatile.to(currentRoomId).emit('board-cursor', broadcast);
-      } else {
-        socket.to(currentRoomId).emit('board-cursor', broadcast);
-      }
+      socket.to(currentRoomId).emit('board-cursor', broadcast);
     });
 
     socket.on('editor-cursor', (payload: unknown) => {
