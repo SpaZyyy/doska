@@ -72,6 +72,7 @@ export default function App() {
     'connecting'
   );
   const [participantCount, setParticipantCount] = useState<number>(1);
+  const [roomError, setRoomError] = useState('');
 
   // Code state
   const [code, setCode] = useState<string>(DEFAULT_PYTHON_CODE);
@@ -135,8 +136,13 @@ export default function App() {
       setConnectionState('reconnecting');
     });
 
+    client.on('room-error', ({ message }: { message: string }) => {
+      setRoomError(message);
+    });
+
     client.on('room-state', (state: RoomStatePayload) => {
       if (state.roomId !== roomId) return;
+      setRoomError('');
       if (state.theme === 'dark' || state.theme === 'light') {
         setTheme(state.theme);
       }
@@ -395,6 +401,27 @@ export default function App() {
         : Math.abs(workspaceSplit - PRESET_WIDTHS.code) <= 2
           ? 'code'
           : null;
+
+  if (roomError) {
+    return (
+      <main className="grid h-dvh place-items-center bg-[#0e141f] p-5 text-slate-100">
+        <div className="w-full max-w-md rounded-xl border border-slate-800 bg-[#151f2e] p-6">
+          <h1 className="text-xl font-semibold">Вход в комнату недоступен</h1>
+          <p className="mt-2 text-sm text-slate-300" role="alert">{roomError}</p>
+          <div className="mt-5 flex flex-wrap gap-3">
+            <button
+              className="rounded-lg bg-sky-400 px-3 py-2 text-sm font-medium text-slate-950"
+              type="button"
+              onClick={() => window.location.reload()}
+            >
+              Повторить
+            </button>
+            <a className="rounded-lg border border-slate-600 px-3 py-2 text-sm" href="/">Создать комнату</a>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#0F1115] dark:text-[#E6EDF3]">

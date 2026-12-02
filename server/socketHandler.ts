@@ -82,6 +82,11 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
         return;
       }
 
+      if (currentRoomId !== rawRoomId && store.getRoom(rawRoomId)?.admissionLocked) {
+        socket.emit('room-error', { message: 'Администратор временно закрыл вход в эту комнату.' });
+        return;
+      }
+
       if (currentRoomId && currentRoomId !== rawRoomId) {
         leaveCurrentRoom();
       }

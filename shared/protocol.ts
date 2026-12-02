@@ -50,6 +50,14 @@ export interface RoomParticipant {
   editorCursor: EditorCursorState | null;
 }
 
+export interface AdminRoomSummary {
+  roomId: string;
+  admissionLocked: boolean;
+  isRunning: boolean;
+  lastActivityAt: number;
+  participants: Array<Pick<RoomParticipant, 'name'>>;
+}
+
 export interface RoomStatePayload {
   roomId: string;
   theme: RoomTheme;

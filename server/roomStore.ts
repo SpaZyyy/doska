@@ -3,6 +3,7 @@ import {
   DEFAULT_PYTHON_CODE,
   PARTICIPANT_COLORS,
   sanitizeUserName,
+  type AdminRoomSummary,
   type BoardCursorState,
   type BoardRecordsDiff,
   type EditorCursorState,
@@ -21,6 +22,7 @@ const ROOM_IDLE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export interface RoomData {
   roomId: string;
+  admissionLocked: boolean;
   theme: RoomTheme;
   code: string;
   boardRecords: Record<string, TLRecord>;
@@ -42,6 +44,7 @@ export class RoomStore {
     if (!room) {
       room = {
         roomId,
+        admissionLocked: false,
         theme: 'dark',
         code: DEFAULT_PYTHON_CODE,
         boardRecords: {},
@@ -275,10 +278,28 @@ export class RoomStore {
     };
   }
 
+  listRoomsForAdmin(): AdminRoomSummary[] {
+    return Array.from(this.rooms.values(), (room) => ({
+      roomId: room.roomId,
+      admissionLocked: room.admissionLocked,
+      isRunning: room.isRunning,
+      lastActivityAt: room.lastActivityAt,
+      participants: this.getParticipantsList(room).map(({ name }) => ({ name })),
+    })).sort((first, second) => second.lastActivityAt - first.lastActivityAt);
+  }
+
+  setAdmissionLocked(roomId: string, admissionLocked: boolean): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    room.admissionLocked = admissionLocked;
+    room.lastActivityAt = Date.now();
+    return true;
+  }
+
   pruneIdleRooms(now = Date.now()): number {
     let pruned = 0;
     for (const [roomId, room] of this.rooms.entries()) {
-      if (room.participants.size === 0 && !room.isRunning && now - room.lastActivityAt > ROOM_IDLE_TTL_MS) {
+      if (room.participants.size === 0 && !room.isRunning && !room.admissionLocked && now - room.lastActivityAt > ROOM_IDLE_TTL_MS) {
         this.rooms.delete(roomId);
         pruned++;
       }
