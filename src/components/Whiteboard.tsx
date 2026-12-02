@@ -23,6 +23,7 @@ interface WhiteboardProps {
   theme: RoomTheme;
   initialRecords: Record<string, unknown> | null;
   initialRecordsVersion: number;
+  readOnly: boolean;
 }
 
 const boardShortcuts: TLUiOverrides = {
@@ -67,7 +68,7 @@ function createEmptyDiff(): BoardRecordsDiff {
   return { added: {}, updated: {}, removed: {} };
 }
 
-function applyRecordsToEditor(editor: Editor, recordsMap: Record<string, unknown>): void {
+function applyRecordsToEditor(editor: Editor, recordsMap: Record<string, unknown>, reconcile: boolean): void {
   const incoming = Object.values(recordsMap).filter(
     (rec): rec is TLRecord =>
       Boolean(rec) &&
@@ -76,10 +77,17 @@ function applyRecordsToEditor(editor: Editor, recordsMap: Record<string, unknown
       typeof (rec as TLRecord).typeName === 'string'
   );
 
-  if (incoming.length === 0) return;
+  if (!reconcile && incoming.length === 0) return;
+
+  const ids = new Set(incoming.map((record) => record.id));
+  const hasPages = incoming.some((record) => record.typeName === 'page');
+  const staleRecords = reconcile ? Object.values(editor.store.serialize('document')).filter((record) =>
+    !ids.has(record.id) && record.typeName !== 'document' && (record.typeName !== 'page' || hasPages || record.id !== 'page:page'),
+  ) : [];
 
   editor.store.mergeRemoteChanges(() => {
     editor.store.put(incoming);
+    editor.store.remove(staleRecords.map((record) => record.id));
   });
 }
 
@@ -123,12 +131,14 @@ export function Whiteboard({
   theme,
   initialRecords,
   initialRecordsVersion,
+  readOnly,
 }: WhiteboardProps) {
   const containerRef = useRef<HTMLElement | null>(null);
   const editorRef = useRef<Editor | null>(null);
   const socketRef = useRef<Socket | null>(socket);
   const roomIdRef = useRef(roomId);
   const themeRef = useRef<RoomTheme>(theme);
+  const readOnlyRef = useRef(readOnly);
   const unsubscribeStoreRef = useRef<(() => void) | null>(null);
   const unsubscribeCameraRef = useRef<(() => void) | null>(null);
   const pendingOutboundRef = useRef<BoardRecordsDiff>(createEmptyDiff());
@@ -142,6 +152,7 @@ export function Whiteboard({
   socketRef.current = socket;
   roomIdRef.current = roomId;
   themeRef.current = theme;
+  readOnlyRef.current = readOnly;
 
   const flushOutbound = useCallback(() => {
     if (flushTimerRef.current !== null) {
@@ -150,9 +161,9 @@ export function Whiteboard({
     }
 
     const diff = pendingOutboundRef.current;
-    if (!hasChanges(diff)) return;
-
     pendingOutboundRef.current = createEmptyDiff();
+    if (readOnlyRef.current || !hasChanges(diff)) return;
+
     socketRef.current?.emit('board-change', {
       roomId: roomIdRef.current,
       changes: diff,
@@ -250,13 +261,23 @@ export function Whiteboard({
     };
   }, []);
 
+  useEffect(() => {
+    if (!mountedEditor) return;
+    if (readOnly) {
+      mountedEditor.cancel();
+      mountedEditor.setCurrentTool('select');
+      flushOutbound();
+    }
+    mountedEditor.updateInstanceState({ isReadonly: readOnly });
+  }, [flushOutbound, mountedEditor, readOnly]);
+
   // Apply initial room snapshot when received from server
   useEffect(() => {
     if (!initialRecords || initialRecordsVersion === lastAppliedVersionRef.current) return;
     const editor = editorRef.current;
     if (!editor) return;
 
-    applyRecordsToEditor(editor, initialRecords);
+    applyRecordsToEditor(editor, initialRecords, readOnlyRef.current);
     lastAppliedVersionRef.current = initialRecordsVersion;
   }, [initialRecords, initialRecordsVersion]);
 
@@ -303,7 +324,7 @@ export function Whiteboard({
       setZoomPercent(Math.round(editor.getZoomLevel() * 100));
 
       if (initialRecords && initialRecordsVersion !== lastAppliedVersionRef.current) {
-        applyRecordsToEditor(editor, initialRecords);
+        applyRecordsToEditor(editor, initialRecords, readOnlyRef.current);
         lastAppliedVersionRef.current = initialRecordsVersion;
       }
 
@@ -326,6 +347,7 @@ export function Whiteboard({
       unsubscribeStoreRef.current?.();
       unsubscribeStoreRef.current = editor.store.listen(
         (entry) => {
+          if (readOnlyRef.current) return;
           const diff: BoardRecordsDiff = {
             added: entry.changes.added as Record<string, unknown>,
             updated: entry.changes.updated as Record<string, [unknown, unknown]>,

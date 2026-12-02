@@ -4,11 +4,13 @@ import { Check, Link2, Moon, Pencil, Sun, Users } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import {
   DEFAULT_PYTHON_CODE,
+  DEFAULT_ROOM_PERMISSIONS,
   MAX_USER_NAME_LENGTH,
   type EditorCursorBroadcast,
   type EditorCursorState,
   type ExecutionFinishedPayload,
   type RoomParticipant,
+  type RoomPermissions,
   type RoomStatePayload,
   type RoomTheme,
   type RoomUsersPayload,
@@ -72,7 +74,8 @@ export default function App() {
     'connecting'
   );
   const [participantCount, setParticipantCount] = useState<number>(1);
-  const [roomError, setRoomError] = useState('');
+  const [roomError, setRoomError] = useState<{ message: string; blocked?: boolean } | null>(null);
+  const [permissions, setPermissions] = useState<RoomPermissions>(DEFAULT_ROOM_PERMISSIONS);
 
   // Code state
   const [code, setCode] = useState<string>(DEFAULT_PYTHON_CODE);
@@ -125,7 +128,6 @@ export default function App() {
       setSelfSocketId(client.id ?? null);
       client.emit('join-room', {
         roomId,
-        userId: browserUserId,
         name: savedNameRef.current,
       });
     };
@@ -136,13 +138,14 @@ export default function App() {
       setConnectionState('reconnecting');
     });
 
-    client.on('room-error', ({ message }: { message: string }) => {
-      setRoomError(message);
+    client.on('room-error', (error: { message: string; blocked?: boolean }) => {
+      setRoomError(error);
     });
 
     client.on('room-state', (state: RoomStatePayload) => {
       if (state.roomId !== roomId) return;
-      setRoomError('');
+      setRoomError(null);
+      setPermissions(state.permissions ?? DEFAULT_ROOM_PERMISSIONS);
       if (state.theme === 'dark' || state.theme === 'light') {
         setTheme(state.theme);
       }
@@ -244,7 +247,7 @@ export default function App() {
       client.disconnect();
       setSocket(null);
     };
-  }, [browserUserId, roomId]);
+  }, [roomId]);
 
   useEffect(() => {
     if (isEditingName) {
@@ -284,10 +287,11 @@ export default function App() {
   }, []);
 
   const handleToggleRoomTheme = useCallback(() => {
+    if (!permissions.draw) return;
     const nextTheme: RoomTheme = theme === 'dark' ? 'light' : 'dark';
     setTheme(nextTheme);
     socket?.emit('theme-change', { roomId, theme: nextTheme });
-  }, [roomId, socket, theme]);
+  }, [permissions.draw, roomId, socket, theme]);
 
   const handleStartEditName = () => {
     setNameDraft(displayName);
@@ -317,11 +321,12 @@ export default function App() {
 
   const handleLocalCodeChange = useCallback(
     (nextCode: string) => {
+      if (!permissions.editCode) return;
       codeRef.current = nextCode;
       setCode(nextCode);
       socket?.emit('code-change', { roomId, code: nextCode });
     },
-    [roomId, socket]
+    [permissions.editCode, roomId, socket]
   );
 
   const handleLocalEditorCursorChange = useCallback(
@@ -337,17 +342,17 @@ export default function App() {
   );
 
   const handleRunCode = useCallback(() => {
-    if (!socket || isRunning) return;
-    socket.emit('run-code', { roomId, code: codeRef.current });
-  }, [isRunning, roomId, socket]);
+    if (!socket || isRunning || !permissions.runCode) return;
+    socket.emit('run-code', permissions.editCode ? { roomId, code: codeRef.current } : { roomId });
+  }, [isRunning, permissions.editCode, permissions.runCode, roomId, socket]);
 
   const handleStopCode = useCallback(() => {
-    socket?.emit('stop-code', { roomId });
-  }, [roomId, socket]);
+    if (permissions.runCode) socket?.emit('stop-code', { roomId });
+  }, [permissions.runCode, roomId, socket]);
 
   const handleClearTerminal = useCallback(() => {
-    socket?.emit('clear-terminal', { roomId });
-  }, [roomId, socket]);
+    if (permissions.runCode) socket?.emit('clear-terminal', { roomId });
+  }, [permissions.runCode, roomId, socket]);
 
   const handleCopyInviteLink = useCallback(async () => {
     const shareUrl = window.location.href;
@@ -406,8 +411,8 @@ export default function App() {
     return (
       <main className="grid h-dvh place-items-center bg-[#0e141f] p-5 text-slate-100">
         <div className="w-full max-w-md rounded-xl border border-slate-800 bg-[#151f2e] p-6">
-          <h1 className="text-xl font-semibold">Вход в комнату недоступен</h1>
-          <p className="mt-2 text-sm text-slate-300" role="alert">{roomError}</p>
+          <h1 className="text-xl font-semibold">{roomError.blocked ? 'Профиль заблокирован' : 'Вход в комнату недоступен'}</h1>
+          <p className="mt-2 text-sm text-slate-300" role="alert">{roomError.message}</p>
           <div className="mt-5 flex flex-wrap gap-3">
             <button
               className="rounded-lg bg-sky-400 px-3 py-2 text-sm font-medium text-slate-950"
@@ -416,12 +421,20 @@ export default function App() {
             >
               Повторить
             </button>
-            <a className="rounded-lg border border-slate-600 px-3 py-2 text-sm" href="/">Создать комнату</a>
+            {!roomError.blocked && (
+              <a className="rounded-lg border border-slate-600 px-3 py-2 text-sm" href="/">Создать комнату</a>
+            )}
           </div>
         </div>
       </main>
     );
   }
+
+  const disabledFeatures = [
+    permissions.draw ? '' : 'рисование',
+    permissions.editCode ? '' : 'редактирование кода',
+    permissions.runCode ? '' : 'запуск Python',
+  ].filter(Boolean);
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#0F1115] dark:text-[#E6EDF3]">
@@ -577,6 +590,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleToggleRoomTheme}
+            disabled={!permissions.draw}
             aria-label={
               theme === 'dark'
                 ? 'Включить светлую тему для всех участников'
@@ -661,6 +675,12 @@ export default function App() {
         </div>
       </header>
 
+      {disabledFeatures.length > 0 && (
+        <p role="status" className="shrink-0 border-b border-amber-300/20 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950/35 dark:text-amber-200">
+          Администратор ограничил: {disabledFeatures.join(', ')}.
+        </p>
+      )}
+
       {/* Workspace */}
       <main className="min-h-0 flex-1 overflow-hidden">
         <SplitPane
@@ -678,6 +698,7 @@ export default function App() {
               theme={theme}
               initialRecords={initialBoardRecords}
               initialRecordsVersion={initialBoardVersion}
+              readOnly={!permissions.draw}
             />
           }
           second={
@@ -696,6 +717,8 @@ export default function App() {
                   theme={theme}
                   remoteSyncVersion={remoteSyncVersion}
                   isRunning={isRunning}
+                  readOnly={!permissions.editCode}
+                  canRun={permissions.runCode}
                   remotePeers={remotePeers}
                   onLocalCodeChange={handleLocalCodeChange}
                   onLocalCursorChange={handleLocalEditorCursorChange}
@@ -708,6 +731,7 @@ export default function App() {
                   entries={terminalEntries}
                   isRunning={isRunning}
                   lastResult={lastExecutionResult}
+                  canClear={permissions.runCode}
                   onClear={handleClearTerminal}
                 />
               }

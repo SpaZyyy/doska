@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Server as HttpServer } from 'node:http';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import { Server as SocketIOServer } from 'socket.io';
 import {
   isValidRoomId,
@@ -12,6 +12,7 @@ import {
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
   type PointerSurface,
+  type RoomPermission,
   type RoomUsersPayload,
   type TerminalEntry,
   type TerminalOutputPayload,
@@ -19,14 +20,27 @@ import {
 } from '../shared/protocol.ts';
 import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner.ts';
 import { RoomStore } from './roomStore.ts';
+import type { ModerationStore } from './moderation.ts';
+
+export interface ModerationNotifications {
+  permissionsChanged: (roomId: string, userId: string) => void;
+  participantBanned: (userId: string) => void;
+}
+
+const BLOCKED_MESSAGE = 'Этот профиль заблокирован администратором доски.';
 
 const MAX_CONCURRENT_PYTHON_RUNS = 2;
 
-export function attachSocketServer(httpServer: HttpServer, allowedOrigins: string[] | boolean) {
+export function attachSocketServer(
+  httpServer: HttpServer,
+  allowedOrigins: string[] | boolean,
+  moderation: ModerationStore,
+) {
   const io = new SocketIOServer(httpServer, {
     cors: {
       origin: allowedOrigins,
       methods: ['GET', 'POST'],
+      credentials: true,
     },
     maxHttpBufferSize: 10 * 1024 * 1024, // 10 MB to support drag-and-drop images on tldraw
   });
@@ -39,8 +53,33 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
   }, 30 * 60 * 1000);
   cleanupInterval.unref();
 
+  const identities = new WeakMap<IncomingMessage, { userId: string; fresh: boolean }>();
+  const identify = (request: IncomingMessage) => {
+    const known = identities.get(request);
+    if (known) return known;
+    const verified = moderation.readIdentity(request.headers.cookie);
+    const identity = { userId: verified ?? moderation.createParticipantId(), fresh: !verified };
+    identities.set(request, identity);
+    return identity;
+  };
+
+  io.engine.on('initial_headers', (headers, request) => {
+    const { userId, fresh } = identify(request);
+    if (fresh) headers['Set-Cookie'] = moderation.identityCookie(userId);
+  });
+
   io.on('connection', (socket) => {
+    const { userId } = identify(socket.request);
+    socket.data.userId = userId;
+    if (moderation.isBanned(userId)) {
+      socket.emit('room-error', { message: BLOCKED_MESSAGE, blocked: true });
+      socket.disconnect();
+      return;
+    }
+
     let currentRoomId: string | null = null;
+    const allowed = (roomId: string, permission: RoomPermission) =>
+      !moderation.isBanned(userId) && moderation.permissionsFor(roomId, userId)[permission];
 
     const broadcastUsers = (roomId: string) => {
       const room = store.getRoom(roomId);
@@ -67,13 +106,11 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
 
     socket.on('join-room', (rawPayload: unknown) => {
       let rawRoomId: unknown = rawPayload;
-      let userId: string | undefined;
       let preferredName: string | null | undefined;
 
       if (rawPayload && typeof rawPayload === 'object') {
-        const obj = rawPayload as { roomId?: unknown; userId?: unknown; name?: unknown };
+        const obj = rawPayload as { roomId?: unknown; name?: unknown };
         rawRoomId = obj.roomId;
-        if (typeof obj.userId === 'string') userId = obj.userId;
         if (typeof obj.name === 'string') preferredName = obj.name;
       }
 
@@ -101,7 +138,10 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
       );
 
       // Send full authoritative room state to the newly joined participant
-      socket.emit('room-state', store.serializeRoomState(room, participant));
+      socket.emit('room-state', {
+        ...store.serializeRoomState(room, participant),
+        permissions: moderation.permissionsFor(rawRoomId, userId),
+      });
 
       // Notify everyone in the room of updated participant list
       broadcastUsers(rawRoomId);
@@ -130,7 +170,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     });
 
     socket.on('theme-change', (payload: unknown) => {
-      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      if (!currentRoomId || !allowed(currentRoomId, 'draw') || !payload || typeof payload !== 'object') return;
       const { theme } = payload as { theme?: unknown };
       if (!isValidTheme(theme)) return;
 
@@ -228,7 +268,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     });
 
     socket.on('code-change', (payload: unknown) => {
-      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      if (!currentRoomId || !allowed(currentRoomId, 'editCode') || !payload || typeof payload !== 'object') return;
       const { code } = payload as { code?: unknown };
       if (typeof code !== 'string') return;
       if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) return;
@@ -242,7 +282,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     });
 
     socket.on('board-change', (payload: unknown) => {
-      if (!currentRoomId || !payload || typeof payload !== 'object') return;
+      if (!currentRoomId || !allowed(currentRoomId, 'draw') || !payload || typeof payload !== 'object') return;
       const { changes } = payload as { changes?: unknown };
       const diff = store.applyBoardDiff(currentRoomId, changes);
       if (!diff) return;
@@ -255,13 +295,13 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     });
 
     socket.on('clear-terminal', () => {
-      if (!currentRoomId) return;
+      if (!currentRoomId || !allowed(currentRoomId, 'runCode')) return;
       store.clearTerminal(currentRoomId);
       io.to(currentRoomId).emit('clear-terminal', { roomId: currentRoomId });
     });
 
     socket.on('stop-code', () => {
-      if (!currentRoomId) return;
+      if (!currentRoomId || !allowed(currentRoomId, 'runCode')) return;
       const room = store.getRoom(currentRoomId);
       if (room?.activeRun) {
         room.activeRun.cancel();
@@ -269,7 +309,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     });
 
     socket.on('run-code', (payload: unknown) => {
-      if (!currentRoomId) return;
+      if (!currentRoomId || !allowed(currentRoomId, 'runCode')) return;
       const roomId = currentRoomId;
       const room = store.getOrCreateRoom(roomId);
 
@@ -278,7 +318,8 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
       }
 
       const rawCode =
-        payload && typeof payload === 'object' && typeof (payload as { code?: unknown }).code === 'string'
+        allowed(roomId, 'editCode') && payload && typeof payload === 'object' &&
+          typeof (payload as { code?: unknown }).code === 'string'
           ? (payload as { code: string }).code
           : room.code;
 
@@ -330,12 +371,14 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
       });
 
       room.activeRun = handle;
+      room.activeRunUserId = userId;
 
       handle.done
         .finally(() => { activeRuns -= 1; })
         .then((result) => {
           room.isRunning = false;
           room.activeRun = null;
+          room.activeRunUserId = null;
           room.lastExitCode = result.exitCode;
 
           const finishedPayload: ExecutionFinishedPayload = {
@@ -351,6 +394,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
         .catch((err: unknown) => {
           room.isRunning = false;
           room.activeRun = null;
+          room.activeRunUserId = null;
           room.lastExitCode = 1;
           const message = err instanceof Error ? err.message : 'Неизвестная ошибка выполнения';
           const entry: TerminalEntry = {
@@ -377,7 +421,33 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     });
   });
 
-  return { io, store };
+  const notifications: ModerationNotifications = {
+    permissionsChanged(roomId, userId) {
+      const room = store.getRoom(roomId);
+      if (!room) return;
+      const permissions = moderation.permissionsFor(roomId, userId);
+      if (!permissions.runCode && room.activeRunUserId === userId) room.activeRun?.cancel();
+      for (const participant of room.participants.values()) {
+        if (participant.userId !== userId) continue;
+        io.sockets.sockets.get(participant.socketId)?.emit('room-state', {
+          ...store.serializeRoomState(room, participant),
+          permissions,
+        });
+      }
+    },
+    participantBanned(userId) {
+      for (const room of store.listRooms()) {
+        if (room.activeRunUserId === userId) room.activeRun?.cancel();
+      }
+      for (const socket of io.sockets.sockets.values()) {
+        if (socket.data.userId !== userId) continue;
+        socket.emit('room-error', { message: BLOCKED_MESSAGE, blocked: true });
+        socket.disconnect();
+      }
+    },
+  };
+
+  return { io, store, notifications };
 }
 
 function isEditorCoordinate(value: unknown): value is number {

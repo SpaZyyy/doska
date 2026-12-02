@@ -50,12 +50,31 @@ export interface RoomParticipant {
   editorCursor: EditorCursorState | null;
 }
 
+export const ROOM_PERMISSIONS = ['draw', 'editCode', 'runCode'] as const;
+export type RoomPermission = typeof ROOM_PERMISSIONS[number];
+export type RoomPermissions = Record<RoomPermission, boolean>;
+export const DEFAULT_ROOM_PERMISSIONS: RoomPermissions = { draw: true, editCode: true, runCode: true };
+
+export interface AdminParticipantSummary {
+  userId: string;
+  name: string;
+  connectionCount: number;
+  permissions: RoomPermissions;
+}
+
 export interface AdminRoomSummary {
   roomId: string;
+  hasRoom: boolean;
   admissionLocked: boolean;
   isRunning: boolean;
   lastActivityAt: number;
-  participants: Array<Pick<RoomParticipant, 'name'>>;
+  participants: AdminParticipantSummary[];
+}
+
+export interface AdminBan {
+  userId: string;
+  name: string;
+  bannedAt: number;
 }
 
 export interface RoomStatePayload {
@@ -68,6 +87,7 @@ export interface RoomStatePayload {
   lastExitCode: number | null;
   participantCount: number;
   self: RoomParticipant;
+  permissions?: RoomPermissions;
   participants: RoomParticipant[];
 }
 

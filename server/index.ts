@@ -3,6 +3,7 @@ import express, { type Express } from 'express';
 import http, { type Server as HttpServer } from 'node:http';
 import { attachSocketServer } from './socketHandler.ts';
 import { createAdminRouter } from './admin.ts';
+import { ModerationStore } from './moderation.ts';
 
 export interface BackendServerContext {
   app: Express;
@@ -18,8 +19,9 @@ export function createBackendServer(): BackendServerContext {
     ? configuredOrigin.split(',').map((item) => item.trim()).filter(Boolean)
     : true;
 
-  const { store } = attachSocketServer(httpServer, allowedOrigins);
-  app.use('/api/admin', createAdminRouter(store));
+  const moderation = new ModerationStore();
+  const { store, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation);
+  app.use('/api/admin', createAdminRouter(store, moderation, notifications));
 
   app.use(
     cors({

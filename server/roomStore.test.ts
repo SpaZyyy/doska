@@ -148,3 +148,13 @@ test('a delayed hide from the previous pane does not clear the active pointer', 
   assert.equal(store.updateBoardCursor(room.roomId, participant.socketId, { ...board, visible: false }), null);
   assert.deepEqual(participant.boardCursor, editor);
 });
+
+test('tabs of the same browser profile share the participant name in a room', () => {
+  const store = new RoomStore();
+  const first = store.addParticipant('profile_room', 'first_socket', 'same_profile', 'Женя').participant;
+  const second = store.addParticipant('profile_room', 'other_socket', 'same_profile').participant;
+  assert.equal(second.name, 'Женя');
+
+  store.updateParticipantName('profile_room', first.socketId, 'Евгений');
+  assert.equal(second.name, 'Евгений');
+});

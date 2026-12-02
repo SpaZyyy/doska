@@ -1,8 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import express, { type CookieOptions, type ErrorRequestHandler } from 'express';
-import { isValidRoomId } from '../shared/protocol.ts';
+import {
+  isValidRoomId,
+  ROOM_PERMISSIONS,
+  type AdminParticipantSummary,
+  type AdminRoomSummary,
+  type RoomPermission,
+} from '../shared/protocol.ts';
 import { loadAdminKeyVerifier } from './adminKey.ts';
 import type { RoomStore } from './roomStore.ts';
+import { PARTICIPANT_ID_PATTERN, type ModerationStore } from './moderation.ts';
+import type { ModerationNotifications } from './socketHandler.ts';
 
 const SESSION_COOKIE = 'doska_admin';
 const SESSION_DURATION_MS = 8 * 60 * 60 * 1000;
@@ -12,7 +20,11 @@ const LOGIN_WINDOW_MS = 60_000;
 const MAX_LOGIN_ATTEMPTS = 8;
 const MAX_CONCURRENT_VERIFICATIONS = 2;
 
-export function createAdminRouter(store: RoomStore) {
+export function createAdminRouter(
+  store: RoomStore,
+  moderation: ModerationStore,
+  notifications: ModerationNotifications,
+) {
   const router = express.Router();
   const verifyKey = loadAdminKeyVerifier();
   const sessions = new Map<string, number>();
@@ -119,7 +131,54 @@ export function createAdminRouter(store: RoomStore) {
   });
 
   router.get('/rooms', (_req, res) => {
-    res.json({ rooms: store.listRoomsForAdmin() });
+    res.json({ rooms: listAdminRooms(store, moderation), bans: moderation.listBans() });
+  });
+
+  const findName = (roomId: string, userId: string) =>
+    Array.from(store.getRoom(roomId)?.participants.values() ?? [])
+      .find((participant) => participant.userId === userId)?.name ??
+    moderation.listRestrictions().find((rule) => rule.roomId === roomId && rule.userId === userId)?.name;
+
+  router.patch('/rooms/:roomId/participants/:userId', (req, res) => {
+    const { roomId, userId } = req.params;
+    const { permission, allowed } = req.body ?? {};
+    if (!isValidRoomId(roomId) || !isParticipantId(userId) ||
+        !ROOM_PERMISSIONS.includes(permission as RoomPermission) || typeof allowed !== 'boolean') {
+      res.status(400).json({ message: 'Некорректное ограничение участника.' });
+      return;
+    }
+    const name = findName(roomId, userId);
+    if (!name) {
+      res.status(404).json({ message: 'Участник уже покинул комнату.' });
+      return;
+    }
+    moderation.changePermission(roomId, userId, name, permission as RoomPermission, allowed);
+    notifications.permissionsChanged(roomId, userId);
+    res.sendStatus(204);
+  });
+
+  router.post('/bans', (req, res) => {
+    const { roomId, userId } = req.body ?? {};
+    if (!isValidRoomId(roomId) || !isParticipantId(userId)) {
+      res.status(400).json({ message: 'Некорректный идентификатор участника.' });
+      return;
+    }
+    const name = findName(roomId, userId);
+    if (!name) {
+      res.status(404).json({ message: 'Участник уже покинул комнату.' });
+      return;
+    }
+    moderation.ban(userId, name);
+    notifications.participantBanned(userId);
+    res.sendStatus(204);
+  });
+
+  router.delete('/bans/:userId', (req, res) => {
+    if (!isParticipantId(req.params.userId) || !moderation.unban(req.params.userId)) {
+      res.status(404).json({ message: 'Блокировка не найдена.' });
+      return;
+    }
+    res.sendStatus(204);
   });
 
   router.patch('/rooms/:roomId', (req, res) => {
@@ -163,4 +222,71 @@ function getSessionToken(cookieHeader: string | undefined): string | null {
   const cookie = cookieHeader?.split(';').map((value) => value.trim()).find((value) => value.startsWith(prefix));
   const token = cookie?.slice(prefix.length);
   return token && SESSION_TOKEN_PATTERN.test(token) ? token : null;
+}
+
+function isParticipantId(value: unknown): value is string {
+  return typeof value === 'string' && PARTICIPANT_ID_PATTERN.test(value);
+}
+
+function listAdminRooms(store: RoomStore, moderation: ModerationStore): AdminRoomSummary[] {
+  const rooms = new Map<string, AdminRoomSummary>();
+  const participantsByRoom = new Map<string, Map<string, AdminParticipantSummary>>();
+
+  const getParticipants = (roomId: string) => {
+    let participants = participantsByRoom.get(roomId);
+    if (!participants) {
+      participants = new Map();
+      participantsByRoom.set(roomId, participants);
+    }
+    return participants;
+  };
+
+  for (const room of store.listRooms()) {
+    const participants = getParticipants(room.roomId);
+    for (const member of room.participants.values()) {
+      const existing = participants.get(member.userId);
+      if (existing) {
+        existing.connectionCount++;
+      } else {
+        participants.set(member.userId, {
+          userId: member.userId,
+          name: member.name,
+          connectionCount: 1,
+          permissions: moderation.permissionsFor(room.roomId, member.userId),
+        });
+      }
+    }
+    rooms.set(room.roomId, {
+      roomId: room.roomId,
+      hasRoom: true,
+      admissionLocked: room.admissionLocked,
+      isRunning: room.isRunning,
+      lastActivityAt: room.lastActivityAt,
+      participants: [],
+    });
+  }
+
+  for (const rule of moderation.listRestrictions()) {
+    if (moderation.isBanned(rule.userId)) continue;
+    const participants = getParticipants(rule.roomId);
+    if (!participants.has(rule.userId)) {
+      participants.set(rule.userId, { userId: rule.userId, name: rule.name, permissions: rule.permissions, connectionCount: 0 });
+    }
+    if (!rooms.has(rule.roomId)) {
+      rooms.set(rule.roomId, {
+        roomId: rule.roomId,
+        hasRoom: false,
+        admissionLocked: false,
+        isRunning: false,
+        lastActivityAt: rule.updatedAt,
+        participants: [],
+      });
+    }
+  }
+
+  for (const room of rooms.values()) {
+    room.participants = Array.from(getParticipants(room.roomId).values())
+      .sort((first, second) => second.connectionCount - first.connectionCount);
+  }
+  return Array.from(rooms.values()).sort((first, second) => second.lastActivityAt - first.lastActivityAt);
 }

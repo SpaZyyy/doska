@@ -31,6 +31,8 @@ interface CodeEditorProps {
   theme: RoomTheme;
   remoteSyncVersion: number;
   isRunning: boolean;
+  readOnly: boolean;
+  canRun: boolean;
   remotePeers: RoomParticipant[];
   onLocalCodeChange: (nextCode: string) => void;
   onLocalCursorChange: (cursor: EditorCursorState | null) => void;
@@ -72,6 +74,8 @@ export function CodeEditor({
   theme,
   remoteSyncVersion,
   isRunning,
+  readOnly,
+  canRun,
   remotePeers,
   onLocalCodeChange,
   onLocalCursorChange,
@@ -274,7 +278,7 @@ export function CodeEditor({
   };
 
   const handleChange = (value: string | undefined) => {
-    if (isRemoteUpdateRef.current) return;
+    if (isRemoteUpdateRef.current || readOnly) return;
     onLocalCodeChange(value ?? '');
   };
 
@@ -323,8 +327,9 @@ export function CodeEditor({
             <button
               type="button"
               onClick={onStopCode}
+              disabled={!canRun}
               aria-label="Остановить код"
-              className="flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 dark:bg-rose-500/15 dark:text-rose-200 dark:hover:bg-rose-500/25 whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition-colors disabled:opacity-45 disabled:cursor-not-allowed hover:bg-rose-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 dark:bg-rose-500/15 dark:text-rose-200 dark:hover:bg-rose-500/25 whitespace-nowrap shrink-0"
             >
               <Square className="h-3 w-3 fill-current" aria-hidden="true" />
               <span className="editor-action-label">Остановить</span>
@@ -333,9 +338,10 @@ export function CodeEditor({
             <button
               type="button"
               onClick={onRunCode}
+              disabled={!canRun}
               aria-label="Запустить код"
               title="Запустить Python (Ctrl+Enter)"
-              className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 active:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed hover:bg-emerald-500 active:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 whitespace-nowrap shrink-0"
             >
               <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
               <span className="editor-action-label">Запустить код</span>
@@ -359,6 +365,7 @@ export function CodeEditor({
             </div>
           }
           options={{
+            readOnly,
             fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
             fontLigatures: false,
             fontSize: 14,

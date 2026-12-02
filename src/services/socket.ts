@@ -6,6 +6,7 @@ export function createRoomSocket(): Socket {
 
   return io(targetUrl, {
     transports: ['websocket', 'polling'],
+    withCredentials: true,
     reconnection: true,
     reconnectionAttempts: Infinity,
     reconnectionDelay: 500,

@@ -14,10 +14,11 @@ interface TerminalProps {
   entries: TerminalEntry[];
   isRunning: boolean;
   lastResult: ExecutionFinishedPayload | null;
+  canClear: boolean;
   onClear: () => void;
 }
 
-export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalProps) {
+export function Terminal({ entries, isRunning, lastResult, canClear, onClear }: TerminalProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -116,7 +117,7 @@ export function Terminal({ entries, isRunning, lastResult, onClear }: TerminalPr
         <button
           type="button"
           onClick={onClear}
-          disabled={entries.length === 0 && !lastResult}
+          disabled={!canClear || (entries.length === 0 && !lastResult)}
           aria-label="Очистить терминал"
           className="flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 dark:text-[#9BA6B8] dark:hover:bg-white/5 dark:hover:text-[#E6EDF3] whitespace-nowrap shrink-0"
         >

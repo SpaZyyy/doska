@@ -3,7 +3,6 @@ import {
   DEFAULT_PYTHON_CODE,
   PARTICIPANT_COLORS,
   sanitizeUserName,
-  type AdminRoomSummary,
   type BoardCursorState,
   type BoardRecordsDiff,
   type EditorCursorState,
@@ -32,6 +31,7 @@ export interface RoomData {
   isRunning: boolean;
   lastExitCode: number | null;
   activeRun: PythonExecutionHandle | null;
+  activeRunUserId: string | null;
   participants: Map<string, RoomParticipant>;
   lastActivityAt: number;
 }
@@ -54,6 +54,7 @@ export class RoomStore {
         isRunning: false,
         lastExitCode: null,
         activeRun: null,
+        activeRunUserId: null,
         participants: new Map<string, RoomParticipant>(),
         lastActivityAt: Date.now(),
       };
@@ -98,18 +99,17 @@ export class RoomStore {
     const room = this.getOrCreateRoom(roomId);
     const existing = room.participants.get(socketId);
     if (existing) {
-      const sanitized = sanitizeUserName(preferredName);
-      if (sanitized) existing.name = sanitized;
+      this.updateParticipantName(roomId, socketId, preferredName);
       room.lastActivityAt = Date.now();
       return { room, participant: existing };
     }
 
-    const sanitizedName = sanitizeUserName(preferredName);
+    const profileId = typeof userId === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(userId) ? userId : socketId;
+    const profileName = Array.from(room.participants.values()).find((peer) => peer.userId === profileId)?.name;
     const participant: RoomParticipant = {
       socketId,
-      userId:
-        typeof userId === 'string' && /^[A-Za-z0-9_-]{4,40}$/.test(userId) ? userId : socketId,
-      name: sanitizedName ?? this.pickNextDefaultName(room),
+      userId: profileId,
+      name: profileName ?? sanitizeUserName(preferredName) ?? this.pickNextDefaultName(room),
       color: this.pickNextColor(room),
       boardCursor: null,
       editorCursor: null,
@@ -141,7 +141,9 @@ export class RoomStore {
     const sanitized = sanitizeUserName(rawName);
     if (!sanitized) return null;
 
-    participant.name = sanitized;
+    for (const peer of room.participants.values()) {
+      if (peer.userId === participant.userId) peer.name = sanitized;
+    }
     room.lastActivityAt = Date.now();
     return participant;
   }
@@ -278,14 +280,8 @@ export class RoomStore {
     };
   }
 
-  listRoomsForAdmin(): AdminRoomSummary[] {
-    return Array.from(this.rooms.values(), (room) => ({
-      roomId: room.roomId,
-      admissionLocked: room.admissionLocked,
-      isRunning: room.isRunning,
-      lastActivityAt: room.lastActivityAt,
-      participants: this.getParticipantsList(room).map(({ name }) => ({ name })),
-    })).sort((first, second) => second.lastActivityAt - first.lastActivityAt);
+  listRooms(): RoomData[] {
+    return Array.from(this.rooms.values());
   }
 
   setAdmissionLocked(roomId: string, admissionLocked: boolean): boolean {

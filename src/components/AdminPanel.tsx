@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowUpRight, LockKeyhole, LogOut, RefreshCw, Square } from 'lucide-react';
-import type { AdminRoomSummary } from '../../shared/protocol';
+import type { AdminBan, AdminRoomSummary, RoomPermission } from '../../shared/protocol';
 
 type View = 'loading' | 'login' | 'dashboard' | 'unavailable';
 
 const actionClass =
   'inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-sm font-medium text-slate-200 hover:border-slate-500 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-45';
+
+const permissionLabels: ReadonlyArray<[RoomPermission, string]> = [
+  ['draw', 'Рисовать'],
+  ['editCode', 'Редактировать код'],
+  ['runCode', 'Запускать Python'],
+];
 
 const activityDate = new Intl.DateTimeFormat('ru', {
   dateStyle: 'short',
@@ -28,9 +34,11 @@ async function responseError(response: Response, fallback: string): Promise<stri
 export default function AdminPanel() {
   const [view, setView] = useState<View>('loading');
   const [rooms, setRooms] = useState<AdminRoomSummary[]>([]);
+  const [bans, setBans] = useState<AdminBan[]>([]);
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [pendingPermission, setPendingPermission] = useState<{ field: string; allowed: boolean } | null>(null);
   const currentRead = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
@@ -43,15 +51,17 @@ export default function AdminPanel() {
       if (request.signal.aborted) return;
       if (response.status === 401) {
         setRooms([]);
+        setBans([]);
         setView('login');
         return;
       }
       if (!response.ok) {
         throw new Error(await responseError(response, 'Не удалось загрузить комнаты.'));
       }
-      const data = await response.json() as { rooms: AdminRoomSummary[] };
+      const data = await response.json() as { rooms: AdminRoomSummary[]; bans: AdminBan[] };
       if (request.signal.aborted) return;
       setRooms(data.rooms);
+      setBans(data.bans ?? []);
       setView('dashboard');
       setError('');
     } catch (problem) {
@@ -83,6 +93,7 @@ export default function AdminPanel() {
       if (response.status === 401 && path !== '/login') {
         setView('login');
         setRooms([]);
+        setBans([]);
       }
       if (!response.ok) throw new Error(await responseError(response, 'Не удалось выполнить действие.'));
       await onSuccess();
@@ -104,11 +115,14 @@ export default function AdminPanel() {
   const logout = () => {
     void mutate('/logout', { method: 'POST' }, () => {
       setRooms([]);
+      setBans([]);
       setView('login');
     });
   };
 
-  const participantsCount = rooms.reduce((count, room) => count + room.participants.length, 0);
+  const participantsCount = new Set(rooms.flatMap((room) =>
+    room.participants.filter((participant) => participant.connectionCount > 0).map((participant) => participant.userId),
+  )).size;
   const runsCount = rooms.filter((room) => room.isRunning).length;
 
   return (
@@ -199,60 +213,146 @@ export default function AdminPanel() {
                 {rooms.map((room) => {
                   const path = `/rooms/${encodeURIComponent(room.roomId)}`;
                   return (
-                    <li key={room.roomId} className="grid gap-4 p-4 sm:p-5 lg:grid-cols-[minmax(9rem,1fr)_minmax(12rem,1.5fr)_auto] lg:items-center">
-                      <div className="min-w-0">
-                        <a
-                          href={`/?room=${encodeURIComponent(room.roomId)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex max-w-full items-center gap-1.5 font-mono text-sm font-semibold text-sky-300 hover:underline"
-                        >
-                          <span className="break-all">{room.roomId}</span>
-                          <ArrowUpRight className="size-4 shrink-0" aria-hidden="true" />
-                        </a>
-                        <p className="mt-1 text-xs text-slate-400">
-                          Активность <time dateTime={new Date(room.lastActivityAt).toISOString()}>
-                            {activityDate.format(room.lastActivityAt)}
-                          </time>
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-xs font-medium text-slate-400">Участники ({room.participants.length})</p>
-                        <p className="mt-1 break-words text-sm text-slate-200">
-                          {room.participants.length === 0
-                            ? 'Нет подключений'
-                            : room.participants.map(({ name }) => name).join(', ')}
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className={`mr-1 text-xs font-medium ${room.admissionLocked ? 'text-amber-300' : 'text-emerald-300'}`}>
-                          {room.admissionLocked ? 'Вход закрыт' : 'Вход открыт'}
-                        </span>
-                        <button
-                          className={actionClass}
-                          type="button"
-                          disabled={pending}
-                          onClick={() => { void mutate(path, {
-                            method: 'PATCH',
-                            body: JSON.stringify({ admissionLocked: !room.admissionLocked }),
-                          }, refresh); }}
-                        >
-                          {room.admissionLocked ? 'Разрешить вход' : 'Запретить вход'}
-                        </button>
-                        {room.isRunning && (
-                          <button
-                            className={actionClass}
-                            type="button"
-                            disabled={pending}
-                            onClick={() => { void mutate(`${path}/stop`, { method: 'POST' }, refresh); }}
+                    <li key={room.roomId} className="p-4 sm:p-5">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <a
+                            href={`/?room=${encodeURIComponent(room.roomId)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex max-w-full items-center gap-1.5 font-mono text-sm font-semibold text-sky-300 hover:underline"
                           >
-                            <Square className="size-3.5" aria-hidden="true" /> Остановить Python
-                          </button>
+                            <span className="break-all">{room.roomId}</span>
+                            <ArrowUpRight className="size-4 shrink-0" aria-hidden="true" />
+                          </a>
+                          <p className="mt-1 text-xs text-slate-400">
+                            Активность <time dateTime={new Date(room.lastActivityAt).toISOString()}>
+                              {activityDate.format(room.lastActivityAt)}
+                            </time>
+                          </p>
+                        </div>
+                        {room.hasRoom && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`mr-1 text-xs font-medium ${room.admissionLocked ? 'text-amber-300' : 'text-emerald-300'}`}>
+                              {room.admissionLocked ? 'Вход закрыт' : 'Вход открыт'}
+                            </span>
+                            <button
+                              className={actionClass}
+                              type="button"
+                              disabled={pending}
+                              onClick={() => { void mutate(path, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ admissionLocked: !room.admissionLocked }),
+                              }, refresh); }}
+                            >
+                              {room.admissionLocked ? 'Разрешить вход' : 'Запретить вход'}
+                            </button>
+                            {room.isRunning && (
+                              <button
+                                className={actionClass}
+                                type="button"
+                                disabled={pending}
+                                onClick={() => { void mutate(`${path}/stop`, { method: 'POST' }, refresh); }}
+                              >
+                                <Square className="size-3.5" aria-hidden="true" /> Остановить Python
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
+                      {room.participants.length === 0 ? (
+                        <p className="mt-4 text-sm text-slate-400">Нет подключений</p>
+                      ) : (
+                        <ul className="mt-4 divide-y divide-slate-800 rounded-lg border border-slate-800">
+                          {room.participants.map((participant) => {
+                            const memberPath = `${path}/participants/${encodeURIComponent(participant.userId)}`;
+                            return (
+                              <li key={participant.userId} className="flex flex-wrap items-center justify-between gap-3 p-3">
+                                <div className="min-w-0">
+                                  <p className="break-all text-sm font-semibold">{participant.name}</p>
+                                  <p className="mt-0.5 text-xs text-slate-400">
+                                    {participant.connectionCount > 0 ? `Подключений: ${participant.connectionCount}` : 'Не в сети'}
+                                    {' · '}{participant.userId.slice(0, 8)}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {permissionLabels.map(([permission, label]) => {
+                                    const field = `${memberPath}:${permission}`;
+                                    const allowed = pendingPermission?.field === field
+                                      ? pendingPermission.allowed
+                                      : participant.permissions[permission];
+                                    return (
+                                      <label key={permission} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-slate-700 px-3 text-sm">
+                                        <input
+                                          type="checkbox"
+                                          aria-label={`${participant.name}: ${label}`}
+                                          className="size-4 accent-sky-400"
+                                          checked={allowed}
+                                          disabled={pending}
+                                          onChange={(event) => {
+                                            const allowed = event.target.checked;
+                                            setPendingPermission({ field, allowed });
+                                            void mutate(memberPath, {
+                                              method: 'PATCH',
+                                              body: JSON.stringify({ permission, allowed }),
+                                            }, refresh).finally(() => setPendingPermission(null));
+                                          }}
+                                        />
+                                        {label}
+                                      </label>
+                                    );
+                                  })}
+                                  <button
+                                    type="button"
+                                    className={`${actionClass} text-rose-300`}
+                                    aria-label={`Заблокировать ${participant.name}`}
+                                    disabled={pending}
+                                    onClick={() => {
+                                      if (!window.confirm(`Заблокировать профиль «${participant.name}» во всех комнатах?`)) return;
+                                      void mutate('/bans', {
+                                        method: 'POST',
+                                        body: JSON.stringify({ roomId: room.roomId, userId: participant.userId }),
+                                      }, refresh);
+                                    }}
+                                  >
+                                    Заблокировать
+                                  </button>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                     </li>
                   );
                 })}
+              </ul>
+            )}
+          </section>
+
+          <section aria-labelledby="admin-bans-title" className="mt-8">
+            <h2 id="admin-bans-title" className="text-xl font-semibold">Заблокированные профили</h2>
+            {bans.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-400">Активных блокировок нет.</p>
+            ) : (
+              <ul className="mt-4 divide-y divide-slate-800 rounded-xl border border-slate-800 bg-[#151f2e]">
+                {bans.map(({ userId, name, bannedAt }) => (
+                  <li key={userId} className="flex flex-wrap items-center justify-between gap-3 p-4">
+                    <div className="min-w-0">
+                      <p className="break-all text-sm font-semibold">{name}</p>
+                      <p className="mt-0.5 text-xs text-slate-400">{activityDate.format(bannedAt)} · {userId.slice(0, 8)}</p>
+                    </div>
+                    <button
+                      className={actionClass}
+                      type="button"
+                      aria-label={`Разблокировать ${name}`}
+                      disabled={pending}
+                      onClick={() => { void mutate(`/bans/${encodeURIComponent(userId)}`, { method: 'DELETE' }, refresh); }}
+                    >
+                      Разблокировать
+                    </button>
+                  </li>
+                ))}
               </ul>
             )}
           </section>
