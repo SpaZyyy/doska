@@ -5,7 +5,6 @@ import {
   isValidRoomId,
   isValidTheme,
   type BoardCursorBroadcast,
-  type BoardRecordsDiff,
   type EditorCursorBroadcast,
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
@@ -17,6 +16,8 @@ import {
 import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner.ts';
 import { RoomStore } from './roomStore.ts';
 
+const MAX_CONCURRENT_PYTHON_RUNS = 2;
+
 export function attachSocketServer(httpServer: HttpServer, allowedOrigins: string[] | boolean) {
   const io = new SocketIOServer(httpServer, {
     cors: {
@@ -27,6 +28,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
   });
 
   const store = new RoomStore();
+  let activeRuns = 0;
 
   const cleanupInterval = setInterval(() => {
     store.pruneIdleRooms();
@@ -229,10 +231,8 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
     socket.on('board-change', (payload: unknown) => {
       if (!currentRoomId || !payload || typeof payload !== 'object') return;
       const { changes } = payload as { changes?: unknown };
-      if (!changes || typeof changes !== 'object') return;
-
-      const diff = changes as BoardRecordsDiff;
-      store.applyBoardDiff(currentRoomId, diff);
+      const diff = store.applyBoardDiff(currentRoomId, changes);
+      if (!diff) return;
 
       socket.to(currentRoomId).emit('board-change', {
         roomId: currentRoomId,
@@ -269,11 +269,16 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
           ? (payload as { code: string }).code
           : room.code;
 
-      if (Buffer.byteLength(rawCode, 'utf8') > MAX_CODE_BYTES) {
+      const errorMessage = Buffer.byteLength(rawCode, 'utf8') > MAX_CODE_BYTES
+        ? 'Ошибка: размер кода превышает 100 КБ.\n'
+        : activeRuns >= MAX_CONCURRENT_PYTHON_RUNS
+          ? 'Все среды Python заняты. Повторите запуск через несколько секунд.\n'
+          : null;
+      if (errorMessage) {
         const errEntry: TerminalEntry = {
           id: crypto.randomUUID(),
           stream: 'system',
-          text: 'Ошибка: размер кода превышает 100 КБ.\n',
+          text: errorMessage,
           timestamp: Date.now(),
         };
         store.appendTerminal(roomId, errEntry);
@@ -281,7 +286,11 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
         return;
       }
 
-      room.code = rawCode;
+      if (room.code !== rawCode) {
+        store.updateCode(roomId, rawCode);
+        socket.to(roomId).emit('code-change', { roomId, code: rawCode, senderId: socket.id });
+      }
+      activeRuns += 1;
       room.isRunning = true;
       room.lastExitCode = null;
       store.clearTerminal(roomId);
@@ -310,6 +319,7 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
       room.activeRun = handle;
 
       handle.done
+        .finally(() => { activeRuns -= 1; })
         .then((result) => {
           room.isRunning = false;
           room.activeRun = null;

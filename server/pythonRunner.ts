@@ -1,17 +1,13 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 export const DEFAULT_TIMEOUT_MS = 10_000;
-export const DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024; // 50 KB
-export const MAX_CODE_BYTES = 100 * 1024; // 100 KB
+export const DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024;
+export const MAX_CODE_BYTES = 100 * 1024;
 
 export interface PythonRunOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
-  tempRootDir?: string;
   onChunk: (stream: 'stdout' | 'stderr' | 'system', text: string) => void;
 }
 
@@ -28,184 +24,116 @@ export interface PythonExecutionHandle {
   done: Promise<PythonRunResult>;
 }
 
-const DEFAULT_TEMP_ROOT = path.join(os.tmpdir(), 'koddoska-python-runs');
+// Keep the application directory and host network outside the sandbox. The
+// launcher and its PID namespace also keep child processes tied to this run.
+const SANDBOX_ARGS = [
+  '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
+  '--new-session', '--cap-drop', 'ALL', '--clearenv',
+  '--setenv', 'LANG', 'C.UTF-8', '--setenv', 'HOME', '/tmp',
+  '--ro-bind', '/usr/bin/python3', '/usr/bin/python3',
+  '--ro-bind', '/usr/bin/prlimit', '/usr/bin/prlimit',
+  '--ro-bind', '/usr/lib', '/usr/lib',
+  '--ro-bind', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64',
+  '--size', '16777216', '--tmpfs', '/tmp', '--dev', '/dev', '--chdir', '/tmp',
+  '--', '/usr/bin/prlimit',
+  '--as=67108864', '--nproc=1', '--nofile=64', '--fsize=4194304', '--core=0',
+  '--', '/usr/bin/python3', '-I', '-u', '-',
+];
 
-/**
- * Safely creates a confined temporary .py file inside the runner temp directory.
- */
-async function writeConfinedTempScript(code: string, tempRootDir: string): Promise<string> {
-  const baseDir = path.resolve(tempRootDir);
-  await fs.mkdir(baseDir, { recursive: true, mode: 0o700 });
-
-  const fileName = `lesson_${crypto.randomUUID()}.py`;
-  const scriptPath = path.resolve(baseDir, fileName);
-
-  // Path traversal boundary guard
-  if (!scriptPath.startsWith(baseDir + path.sep)) {
-    throw new Error('Недопустимый путь временного файла');
-  }
-
-  await fs.writeFile(scriptPath, code, { encoding: 'utf8', mode: 0o600 });
-  return scriptPath;
-}
-
-/**
- * Executes a Python 3 script with:
- * - Isolated temp file in /tmp (always deleted after execution)
- * - Unbuffered real-time stdout/stderr streaming
- * - Hard SIGKILL timeout (default 10s)
- * - Hard combined output byte cap (default 50 KB)
- * - Sanitized environment variables (no server secrets exposed)
- */
 export function runPythonCode(code: string, options: PythonRunOptions): PythonExecutionHandle {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-  const tempRootDir = options.tempRootDir ?? DEFAULT_TEMP_ROOT;
+  const startedAt = Date.now();
 
-  let child: ChildProcessWithoutNullStreams | null = null;
-  let cancelled = false;
-  let killedForLimit = false;
-  let timedOut = false;
-  let outputTruncated = false;
-
-  const killChild = (signal: NodeJS.Signals = 'SIGKILL') => {
-    if (!child || child.killed) return;
-    try {
-      child.kill(signal);
-    } catch {
-      // Process may have already exited
-    }
-  };
-
-  const cancel = () => {
-    cancelled = true;
-    killChild('SIGKILL');
-  };
-
-  const done = (async (): Promise<PythonRunResult> => {
-    const startedAt = Date.now();
-
-    if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) {
-      options.onChunk('system', 'Ошибка: размер скрипта превышает допустимый лимит (100 КБ).\n');
-      return {
+  if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) {
+    options.onChunk('system', 'Ошибка: размер скрипта превышает допустимый лимит (100 КБ).\n');
+    return {
+      cancel: () => {},
+      done: Promise.resolve({
         exitCode: 1,
         signal: null,
         timedOut: false,
         outputTruncated: false,
         durationMs: Date.now() - startedAt,
-      };
-    }
+      }),
+    };
+  }
 
-    let scriptPath: string | null = null;
+  const child = spawn('/usr/bin/bwrap', SANDBOX_ARGS, {
+    cwd: '/',
+    env: { LANG: 'C.UTF-8' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
-    try {
-      scriptPath = await writeConfinedTempScript(code, tempRootDir);
+  let cancelled = false;
+  let timedOut = false;
+  let outputTruncated = false;
+  let remainingBytes = maxOutputBytes;
+  const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
 
-      if (cancelled) {
-        return {
-          exitCode: null,
-          signal: 'SIGKILL',
-          timedOut: false,
-          outputTruncated: false,
-          durationMs: Date.now() - startedAt,
-        };
+  const cancel = () => {
+    cancelled = child.kill('SIGKILL') || cancelled;
+  };
+
+  const done = new Promise<PythonRunResult>((resolve) => {
+    const timer = setTimeout(() => {
+      if (!child.kill('SIGKILL')) return;
+      timedOut = true;
+      options.onChunk('system', '\n[Прервано: превышен лимит времени — отправлен SIGKILL]\n');
+    }, timeoutMs);
+
+    const handleData = (stream: 'stdout' | 'stderr') => (chunk: Buffer) => {
+      if (cancelled || timedOut || outputTruncated) return;
+
+      const accepted = Math.min(remainingBytes, chunk.length);
+      remainingBytes -= accepted;
+      const text = decoders[stream].write(chunk.subarray(0, accepted));
+      if (text) options.onChunk(stream, text);
+      if (accepted === chunk.length) return;
+
+      outputTruncated = true;
+      options.onChunk(
+        'system',
+        `\n[Вывод обрезан: превышен лимит ${Math.round(maxOutputBytes / 1024)} КБ — процесс остановлен]\n`
+      );
+      child.kill('SIGKILL');
+    };
+
+    child.stdout.on('data', handleData('stdout'));
+    child.stderr.on('data', handleData('stderr'));
+    child.on('error', (error) => {
+      console.error('Python sandbox launch failed:', error);
+      options.onChunk('system', 'Ошибка запуска изолированной среды Python.\n');
+    });
+    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') {
+        console.error('Python sandbox input failed:', error);
       }
+    });
 
-      const safeEnv: NodeJS.ProcessEnv = {
-        PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-        LANG: 'C.UTF-8',
-        LC_ALL: 'C.UTF-8',
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUNBUFFERED: '1',
-        HOME: os.tmpdir(),
-        TMPDIR: os.tmpdir(),
-      };
-
-      return await new Promise<PythonRunResult>((resolve) => {
-        const proc = spawn('python3', ['-u', '-I', scriptPath!], {
-          shell: false,
-          cwd: tempRootDir,
-          env: safeEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        child = proc;
-
-        // Close stdin immediately so scripts calling input() don't hang silently
-        proc.stdin.end();
-
-        let totalBytes = 0;
-
-        const timer = setTimeout(() => {
-          timedOut = true;
-          options.onChunk(
-            'system',
-            `\n[Прервано: превышен лимит времени выполнения (${Math.round(timeoutMs / 1000)} сек.) — отправлен SIGKILL]\n`
-          );
-          killChild('SIGKILL');
-        }, timeoutMs);
-
-        const handleData = (stream: 'stdout' | 'stderr') => (chunk: Buffer) => {
-          if (killedForLimit || timedOut) return;
-
-          const remaining = maxOutputBytes - totalBytes;
-          if (chunk.length <= remaining) {
-            totalBytes += chunk.length;
-            options.onChunk(stream, chunk.toString('utf8'));
-          } else {
-            if (remaining > 0) {
-              const sliced = chunk.subarray(0, remaining);
-              totalBytes += sliced.length;
-              options.onChunk(stream, sliced.toString('utf8'));
-            }
-            outputTruncated = true;
-            killedForLimit = true;
-            options.onChunk(
-              'system',
-              `\n[Вывод обрезан: превышен лимит ${Math.round(maxOutputBytes / 1024)} КБ — процесс остановлен]\n`
-            );
-            killChild('SIGKILL');
-          }
-        };
-
-        proc.stdout.on('data', handleData('stdout'));
-        proc.stderr.on('data', handleData('stderr'));
-
-        proc.on('error', (err) => {
-          clearTimeout(timer);
-          options.onChunk('stderr', `Ошибка запуска python3: ${err.message}\n`);
-          resolve({
-            exitCode: 1,
-            signal: null,
-            timedOut,
-            outputTruncated,
-            durationMs: Date.now() - startedAt,
-          });
-        });
-
-        proc.on('close', (exitCode, signal) => {
-          clearTimeout(timer);
-          if (cancelled && !timedOut && !outputTruncated) {
-            options.onChunk('system', '\n[Выполнение остановлено пользователем]\n');
-          }
-          resolve({
-            exitCode,
-            signal,
-            timedOut,
-            outputTruncated,
-            durationMs: Date.now() - startedAt,
-          });
-        });
-      });
-    } finally {
-      if (scriptPath) {
-        try {
-          await fs.unlink(scriptPath);
-        } catch {
-          // Ignore if already removed
+    child.once('close', (exitCode, signal) => {
+      clearTimeout(timer);
+      if (!outputTruncated) {
+        for (const stream of ['stdout', 'stderr'] as const) {
+          const text = decoders[stream].end();
+          if (text) options.onChunk(stream, text);
         }
       }
-    }
-  })();
+      if (cancelled && !timedOut && !outputTruncated) {
+        options.onChunk('system', '\n[Выполнение остановлено пользователем]\n');
+      }
+      resolve({
+        exitCode,
+        signal,
+        timedOut,
+        outputTruncated,
+        durationMs: Date.now() - startedAt,
+      });
+    });
+
+    // Python reads the program to EOF before executing it. input() then sees EOF.
+    child.stdin.end(code, 'utf8');
+  });
 
   return { cancel, done };
 }

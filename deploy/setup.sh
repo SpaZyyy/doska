@@ -16,12 +16,12 @@ if [ -z "$REPO_URL" ] || [ -z "$DOMAIN" ]; then
   exit 1
 fi
 
-echo "==> 1/5 Установка системных пакетов (Node.js 20, Python 3, Git, PM2)..."
+echo "==> 1/5 Установка системных пакетов (Node.js, Python 3, Bubblewrap, Git, PM2)..."
 apt update
-apt install -y curl git python3 ca-certificates
+apt install -y curl git python3 bubblewrap util-linux ca-certificates
 
-if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1 | tr -d v)" -lt 20 ]; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+if ! command -v node >/dev/null 2>&1 || ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)'; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt install -y nodejs
 fi
 

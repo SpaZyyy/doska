@@ -1,3 +1,4 @@
+import { createTLSchema, type TLRecord } from '@tldraw/tlschema';
 import {
   DEFAULT_PYTHON_CODE,
   PARTICIPANT_COLORS,
@@ -14,13 +15,17 @@ import type { PythonExecutionHandle } from './pythonRunner.ts';
 
 export const MAX_TERMINAL_ENTRIES = 400;
 export const MAX_BOARD_RECORDS = 5000;
+const MAX_BOARD_BYTES = 16 * 1024 * 1024;
+const BOARD_RECORD_TYPES = createTLSchema().types;
 const ROOM_IDLE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export interface RoomData {
   roomId: string;
   theme: RoomTheme;
   code: string;
-  boardRecords: Record<string, unknown>;
+  boardRecords: Record<string, TLRecord>;
+  boardRecordSizes: Map<string, number>;
+  boardBytes: number;
   terminal: TerminalEntry[];
   isRunning: boolean;
   lastExitCode: number | null;
@@ -40,6 +45,8 @@ export class RoomStore {
         theme: 'dark',
         code: DEFAULT_PYTHON_CODE,
         boardRecords: {},
+        boardRecordSizes: new Map(),
+        boardBytes: 0,
         terminal: [],
         isRunning: false,
         lastExitCode: null,
@@ -172,34 +179,54 @@ export class RoomStore {
     room.lastActivityAt = Date.now();
   }
 
-  applyBoardDiff(roomId: string, diff: BoardRecordsDiff): boolean {
+  applyBoardDiff(roomId: string, input: unknown): BoardRecordsDiff | null {
+    if (!isRecordMap(input)) return null;
+
     const room = this.getOrCreateRoom(roomId);
-    room.lastActivityAt = Date.now();
+    const accepted: BoardRecordsDiff = { added: {}, updated: {}, removed: {} };
 
-    if (diff.added && typeof diff.added === 'object') {
-      for (const [id, record] of Object.entries(diff.added)) {
-        if (Object.keys(room.boardRecords).length >= MAX_BOARD_RECORDS) break;
-        if (isDocumentRecord(record)) {
-          room.boardRecords[id] = record;
-        }
-      }
-    }
+    if (isRecordMap(input.removed)) {
+      for (const [id, record] of Object.entries(input.removed)) {
+        const previous = room.boardRecords[id];
+        if (!isDocumentRecord(id, record)) continue;
 
-    if (diff.updated && typeof diff.updated === 'object') {
-      for (const [id, pair] of Object.entries(diff.updated)) {
-        if (Array.isArray(pair) && pair.length === 2 && isDocumentRecord(pair[1])) {
-          room.boardRecords[id] = pair[1];
-        }
-      }
-    }
-
-    if (diff.removed && typeof diff.removed === 'object') {
-      for (const id of Object.keys(diff.removed)) {
+        room.boardBytes -= room.boardRecordSizes.get(id) ?? 0;
+        room.boardRecordSizes.delete(id);
         delete room.boardRecords[id];
+        accepted.removed[id] = previous ?? record;
       }
     }
 
-    return true;
+    const upsert = (id: string, record: unknown) => {
+      if (Object.hasOwn(accepted.removed, id) || !isDocumentRecord(id, record)) return;
+      const previous = room.boardRecords[id];
+      if (!previous && room.boardRecordSizes.size >= MAX_BOARD_RECORDS) return;
+
+      const size = Buffer.byteLength(JSON.stringify(record), 'utf8');
+      const total = room.boardBytes - (room.boardRecordSizes.get(id) ?? 0) + size;
+      if (total > MAX_BOARD_BYTES) return;
+
+      room.boardRecords[id] = record;
+      room.boardRecordSizes.set(id, size);
+      room.boardBytes = total;
+      if (previous && !Object.hasOwn(accepted.added, id)) {
+        accepted.updated[id] = [previous, record];
+      } else {
+        accepted.added[id] = record;
+      }
+    };
+
+    if (isRecordMap(input.added)) {
+      for (const [id, record] of Object.entries(input.added)) upsert(id, record);
+    }
+    if (isRecordMap(input.updated)) {
+      for (const [id, pair] of Object.entries(input.updated)) {
+        if (Array.isArray(pair) && pair.length === 2) upsert(id, pair[1]);
+      }
+    }
+
+    const hasChanges = Object.values(accepted).some((records) => Object.keys(records).length > 0);
+    return hasChanges ? accepted : null;
   }
 
   appendTerminal(roomId: string, entry: TerminalEntry): void {
@@ -256,8 +283,20 @@ export class RoomStore {
   }
 }
 
-function isDocumentRecord(record: unknown): record is Record<string, unknown> {
-  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
-  const r = record as Record<string, unknown>;
-  return typeof r.id === 'string' && typeof r.typeName === 'string';
+function isRecordMap(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isDocumentRecord(id: string, value: unknown): value is TLRecord {
+  if (!isRecordMap(value) || value.id !== id || typeof value.typeName !== 'string') return false;
+  if (!Object.hasOwn(BOARD_RECORD_TYPES, value.typeName)) return false;
+
+  const type = BOARD_RECORD_TYPES[value.typeName as TLRecord['typeName']];
+  if (type.scope !== 'document') return false;
+  try {
+    type.validate(value as unknown as TLRecord);
+    return true;
+  } catch {
+    return false;
+  }
 }

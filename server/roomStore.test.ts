@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { PageRecordType, type TLPage } from '@tldraw/tlschema';
 import test from 'node:test';
 import { isValidRoomId, sanitizeUserName } from '../shared/protocol';
-import { MAX_TERMINAL_ENTRIES, RoomStore } from './roomStore';
+import { MAX_BOARD_RECORDS, MAX_TERMINAL_ENTRIES, RoomStore } from './roomStore';
 
 test('validates room IDs and sanitizes user names', () => {
   assert.equal(isValidRoomId('abc123XYZ_'), true);
@@ -69,45 +70,17 @@ test('tracks code updates, board diffs, and remote cursors accurately', () => {
   });
   assert.deepEqual(editorUpdated?.editorCursor, { lineNumber: 3, column: 7 });
 
-  store.applyBoardDiff('lesson_02', {
-    added: {
-      'shape:1': { id: 'shape:1', typeName: 'shape', x: 10, y: 20 },
-    },
-    updated: {},
-    removed: {},
-  });
-  assert.deepEqual(store.getRoom('lesson_02')?.boardRecords['shape:1'], {
-    id: 'shape:1',
-    typeName: 'shape',
-    x: 10,
-    y: 20,
-  });
+  const page = PageRecordType.create({ id: PageRecordType.createId('original'), name: 'Page 1', index: 'a1' as TLPage['index'] });
+  const updatedPage = { ...page, name: 'Page 2' };
 
-  store.applyBoardDiff('lesson_02', {
-    added: {},
-    updated: {
-      'shape:1': [
-        { id: 'shape:1', typeName: 'shape', x: 10, y: 20 },
-        { id: 'shape:1', typeName: 'shape', x: 150, y: 240 },
-      ],
-    },
-    removed: {},
-  });
-  assert.deepEqual(store.getRoom('lesson_02')?.boardRecords['shape:1'], {
-    id: 'shape:1',
-    typeName: 'shape',
-    x: 150,
-    y: 240,
-  });
+  store.applyBoardDiff('lesson_02', { added: { [page.id]: page } });
+  assert.deepEqual(room.boardRecords[page.id], page);
 
-  store.applyBoardDiff('lesson_02', {
-    added: {},
-    updated: {},
-    removed: {
-      'shape:1': { id: 'shape:1', typeName: 'shape' },
-    },
-  });
-  assert.equal(store.getRoom('lesson_02')?.boardRecords['shape:1'], undefined);
+  store.applyBoardDiff('lesson_02', { updated: { [page.id]: [page, updatedPage] } });
+  assert.deepEqual(room.boardRecords[page.id], updatedPage);
+
+  store.applyBoardDiff('lesson_02', { removed: { [page.id]: updatedPage } });
+  assert.equal(room.boardRecords[page.id], undefined);
 
   store.removeParticipant('lesson_02', 'sock-1');
   assert.equal(store.getRoom('lesson_02')?.participants.size, 1);
@@ -139,4 +112,29 @@ test('persists synchronized room theme in room state', () => {
 
   store.updateTheme('room_theme', 'light');
   assert.equal(store.serializeRoomState(room, participant).theme, 'light');
+});
+
+test('forwards only accepted document records and bounds additions sent as updates', () => {
+  const store = new RoomStore();
+  const { room } = store.addParticipant('room_board', 'sock-1');
+  const page = PageRecordType.create({ id: PageRecordType.createId('valid'), name: 'Page', index: 'a1' as TLPage['index'] });
+  const invalidPage = { ...page, id: PageRecordType.createId('invalid'), name: 123 };
+  const diff = store.applyBoardDiff(room.roomId, {
+    added: { [page.id]: page, [invalidPage.id]: invalidPage, 'page:mismatch': page },
+  });
+  assert.deepEqual(diff?.added, { [page.id]: page });
+  assert.deepEqual(room.boardRecords, { [page.id]: page });
+
+  const added = Object.fromEntries(Array.from({ length: MAX_BOARD_RECORDS - 1 }, (_, index) => {
+    const record = { ...page, id: PageRecordType.createId(String(index)) };
+    return [record.id, record];
+  }));
+  store.applyBoardDiff(room.roomId, { added });
+  const changedPage = { ...page, name: 'Renamed' };
+  const extraPage = { ...page, id: PageRecordType.createId('extra') };
+  const update = store.applyBoardDiff(room.roomId, {
+    updated: { [page.id]: [page, changedPage], [extraPage.id]: [extraPage, extraPage] },
+  });
+  assert.deepEqual(update?.updated, { [page.id]: [page, changedPage] });
+  assert.equal(Object.keys(room.boardRecords).length, MAX_BOARD_RECORDS);
 });
