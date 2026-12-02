@@ -3,9 +3,12 @@ import type { Server as HttpServer } from 'node:http';
 import { Server as SocketIOServer } from 'socket.io';
 import {
   isValidRoomId,
+  MAX_EDITOR_SELECTIONS,
   isValidTheme,
   type BoardCursorBroadcast,
   type EditorCursorBroadcast,
+  type EditorCursorState,
+  type EditorSelectionRange,
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
   type PointerSurface,
@@ -186,25 +189,23 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
 
     socket.on('editor-cursor', (payload: unknown) => {
       if (!currentRoomId || !payload || typeof payload !== 'object') return;
-      const { lineNumber, column, cleared } = payload as {
+      const { lineNumber, column, cleared, selections } = payload as {
         lineNumber?: unknown;
         column?: unknown;
         cleared?: unknown;
+        selections?: unknown;
       };
 
-      let nextCursor = null;
-      if (!cleared) {
-        if (
-          typeof lineNumber !== 'number' ||
-          !Number.isInteger(lineNumber) ||
-          lineNumber < 1 ||
-          typeof column !== 'number' ||
-          !Number.isInteger(column) ||
-          column < 1
-        ) {
-          return;
-        }
+      let nextCursor: EditorCursorState | null = null;
+      if (cleared !== true) {
+        if (!isEditorCoordinate(lineNumber) || !isEditorCoordinate(column)) return;
         nextCursor = { lineNumber, column };
+        if (Array.isArray(selections)) {
+          nextCursor.selections = selections
+            .slice(0, MAX_EDITOR_SELECTIONS)
+            .map(readEditorSelection)
+            .filter((range) => range !== null);
+        }
       }
 
       const participant = store.updateEditorCursor(currentRoomId, socket.id, nextCursor);
@@ -372,4 +373,19 @@ export function attachSocketServer(httpServer: HttpServer, allowedOrigins: strin
   });
 
   return { io, store };
+}
+
+function isEditorCoordinate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function readEditorSelection(input: unknown): EditorSelectionRange | null {
+  if (!input || typeof input !== 'object') return null;
+  const { startLineNumber, startColumn, endLineNumber, endColumn } = input as Partial<EditorSelectionRange>;
+  if (!isEditorCoordinate(startLineNumber) || !isEditorCoordinate(startColumn) ||
+      !isEditorCoordinate(endLineNumber) || !isEditorCoordinate(endColumn)) return null;
+  if (startLineNumber > endLineNumber ||
+      (startLineNumber === endLineNumber && startColumn >= endColumn)) return null;
+
+  return { startLineNumber, startColumn, endLineNumber, endColumn };
 }

@@ -6,6 +6,7 @@ import {
   DEFAULT_PYTHON_CODE,
   MAX_USER_NAME_LENGTH,
   type EditorCursorBroadcast,
+  type EditorCursorState,
   type ExecutionFinishedPayload,
   type RoomParticipant,
   type RoomStatePayload,
@@ -318,16 +319,12 @@ export default function App() {
   );
 
   const handleLocalEditorCursorChange = useCallback(
-    (cursor: { lineNumber: number; column: number } | null) => {
+    (cursor: EditorCursorState | null) => {
       if (!socket?.connected) return;
       if (!cursor) {
         socket.emit('editor-cursor', { roomId, cleared: true });
       } else {
-        socket.emit('editor-cursor', {
-          roomId,
-          lineNumber: cursor.lineNumber,
-          column: cursor.column,
-        });
+        socket.emit('editor-cursor', { roomId, ...cursor });
       }
     },
     [roomId, socket]

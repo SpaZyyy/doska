@@ -114,6 +114,11 @@ html.dark {
   white-space: nowrap;
 }
 
+.peer-code-selection {
+  background: color-mix(in srgb, var(--peer-selection-color, #0ea5e9) 36%, transparent);
+  border-radius: 2px;
+}
+
 .peer-text-caret {
   display: block;
   width: 2px;

@@ -26,9 +26,19 @@ export interface BoardCursorState {
   lastActivityTimestamp: number;
 }
 
+export const MAX_EDITOR_SELECTIONS = 32;
+
+export interface EditorSelectionRange {
+  startLineNumber: number;
+  startColumn: number;
+  endLineNumber: number;
+  endColumn: number;
+}
+
 export interface EditorCursorState {
   lineNumber: number;
   column: number;
+  selections?: EditorSelectionRange[];
 }
 
 export interface RoomParticipant {

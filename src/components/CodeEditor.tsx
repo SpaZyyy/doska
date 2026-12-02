@@ -4,7 +4,13 @@ import Editor, { loader, type OnMount } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import { Download, FileCode2, Play, Square } from 'lucide-react';
-import type { RoomParticipant, RoomTheme } from '../../shared/protocol';
+import {
+  MAX_EDITOR_SELECTIONS,
+  PARTICIPANT_COLORS,
+  type EditorCursorState,
+  type RoomParticipant,
+  type RoomTheme,
+} from '../../shared/protocol';
 import { PeerPointers, usePointerPresence } from './PeerPointers';
 import type { PointerPoint } from '../utils/cursorSmoothing';
 
@@ -27,10 +33,14 @@ interface CodeEditorProps {
   isRunning: boolean;
   remotePeers: RoomParticipant[];
   onLocalCodeChange: (nextCode: string) => void;
-  onLocalCursorChange: (cursor: { lineNumber: number; column: number } | null) => void;
+  onLocalCursorChange: (cursor: EditorCursorState | null) => void;
   onRunCode: () => void;
   onStopCode: () => void;
 }
+
+const selectionColors = PARTICIPANT_COLORS.map(
+  (color, index) => `.peer-code-selection-${index} { --peer-selection-color: ${color}; }`,
+).join('\n');
 
 interface PeerCaret extends monaco.editor.IContentWidget {
   element: HTMLSpanElement;
@@ -73,6 +83,7 @@ export function CodeEditor({
   const editorSurfaceRef = useRef<HTMLDivElement>(null);
   const [mountedEditor, setMountedEditor] = useState<monaco.editor.IStandaloneCodeEditor | null>(null);
   const caretsRef = useRef(new Map<string, PeerCaret>());
+  const selectionsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const isRemoteUpdateRef = useRef(false);
   const lastAppliedSyncVersionRef = useRef<number>(remoteSyncVersion);
   const latestCodePropRef = useRef<string>(code);
@@ -178,6 +189,7 @@ export function CodeEditor({
 
     const carets = caretsRef.current;
     const activeIds = new Set<string>();
+    const decorations: monaco.editor.IModelDeltaDecoration[] = [];
     for (const peer of remotePeers) {
       if (!peer.editorCursor) continue;
       const position = model.validatePosition(peer.editorCursor);
@@ -194,7 +206,22 @@ export function CodeEditor({
       caret.element.title = peer.name;
       caret.element.style.setProperty('--peer-color', peer.color);
       caret.element.style.height = `${mountedEditor.getOption(monaco.editor.EditorOption.lineHeight)}px`;
+
+      const colorIndex = PARTICIPANT_COLORS.findIndex((color) => color === peer.color);
+      for (const selection of peer.editorCursor.selections ?? []) {
+        const range = model.validateRange(monaco.Range.lift(selection));
+        if (range.isEmpty()) continue;
+        decorations.push({
+          range,
+          options: {
+            className: `peer-code-selection peer-code-selection-${colorIndex}`,
+            stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+          },
+        });
+      }
     }
+    selectionsRef.current?.set(decorations);
+
     for (const [id, caret] of carets) {
       if (activeIds.has(id)) continue;
       mountedEditor.removeContentWidget(caret);
@@ -205,6 +232,7 @@ export function CodeEditor({
   const handleMount: OnMount = (editor, monacoInstance) => {
     editorRef.current = editor;
     caretsRef.current = new Map();
+    selectionsRef.current = editor.createDecorationsCollection();
     setMountedEditor(editor);
 
     if (editor.getValue() !== latestCodePropRef.current) {
@@ -228,13 +256,20 @@ export function CodeEditor({
       onRunCodeRef.current();
     });
 
-    const publishCaret = () => {
+    const publishCursor = () => {
       if (isRemoteUpdateRef.current || !editor.hasTextFocus()) return;
       const position = editor.getPosition();
-      if (position) onLocalCursorChangeRef.current(position);
+      if (!position) return;
+      const selections = (editor.getSelections() ?? [])
+        .filter((range) => !range.isEmpty())
+        .slice(0, MAX_EDITOR_SELECTIONS)
+        .map(({ startLineNumber, startColumn, endLineNumber, endColumn }) => ({
+          startLineNumber, startColumn, endLineNumber, endColumn,
+        }));
+      onLocalCursorChangeRef.current({ ...position, selections });
     };
-    editor.onDidFocusEditorText(publishCaret);
-    editor.onDidChangeCursorPosition(publishCaret);
+    editor.onDidFocusEditorText(publishCursor);
+    editor.onDidChangeCursorSelection(publishCursor);
     editor.onDidBlurEditorText(() => onLocalCursorChangeRef.current(null));
   };
 
@@ -263,6 +298,7 @@ export function CodeEditor({
       data-testid="code-editor-pane"
       className="code-editor flex h-full w-full flex-col bg-white dark:bg-[#1E1E1E]"
     >
+      <style>{selectionColors}</style>
 
       {/* Editor toolbar */}
       <div className="editor-toolbar flex h-11 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2 sm:px-3.5 dark:border-white/10 dark:bg-[#161920]">

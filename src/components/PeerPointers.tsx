@@ -13,24 +13,28 @@ interface PointerConnection {
   surface: PointerSurface;
 }
 
-const POINTER_SEND_INTERVAL_MS = 24;
+const POINTER_SEND_INTERVAL_MS = 1000 / 60;
 
 export function usePointerPresence(
   { socket, roomId, surface }: PointerConnection,
   locate: (point: PointerPoint, target: EventTarget) => PointerLocation | null,
 ) {
   const timer = useRef<number | null>(null);
-  const pending = useRef<PointerLocation | null>(null);
+  const pending = useRef<{ point: PointerLocation; sampleTime: number } | null>(null);
   const lastSentAt = useRef<number>(-Infinity);
   const lastSent = useRef<PointerLocation | null>(null);
 
   const sendPending = useCallback(() => {
-    const point = pending.current;
+    const sample = pending.current;
     pending.current = null;
-    if (!point || !socket?.connected) return;
-    const sampleTime = performance.now();
+    if (!sample || !socket?.connected) return;
+    const { point, sampleTime } = sample;
+    const previous = lastSent.current;
+    if (previous && previous.x === point.x && previous.y === point.y && previous.pageId === point.pageId) {
+      return;
+    }
     lastSent.current = point;
-    lastSentAt.current = sampleTime;
+    lastSentAt.current = performance.now();
     socket.emit('board-cursor', { ...point, roomId, surface, sampleTime, visible: true });
   }, [roomId, socket, surface]);
 
@@ -68,13 +72,14 @@ export function usePointerPresence(
     }
     if (!socket?.connected) return;
 
-    const elapsed = performance.now() - lastSentAt.current;
+    const sampleTime = performance.now();
+    const elapsed = sampleTime - lastSentAt.current;
     if (immediate || elapsed >= POINTER_SEND_INTERVAL_MS) {
       clearPending();
-      pending.current = point;
+      pending.current = { point, sampleTime };
       sendPending();
     } else {
-      pending.current = point;
+      pending.current = { point, sampleTime };
       if (timer.current === null) {
         timer.current = window.setTimeout(() => {
           timer.current = null;
