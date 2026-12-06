@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createTLSchema, type TLRecord } from '@tldraw/tlschema';
 import {
   DEFAULT_PYTHON_CODE,
@@ -6,6 +7,7 @@ import {
   type BoardCursorState,
   type BoardRecordsDiff,
   type EditorCursorState,
+  type RoomBootstrap,
   type RoomParticipant,
   type RoomStatePayload,
   type RoomTheme,
@@ -20,9 +22,12 @@ export const MAX_BOARD_RECORDS = STANDARD_ROOM_LIMITS.boardRecords;
 const IN_MEMORY_IDLE_MS = 30 * 60 * 1000;
 const MAX_TOTAL_BOARD_BYTES = 160 * 1024 * 1024;
 const BOARD_RECORD_TYPES = createTLSchema().types;
+const snapshotEpoch = randomUUID();
+let nextSnapshot = 0;
 
 export interface RoomData {
   roomId: string;
+  snapshotRevision: string;
   admissionLocked: boolean;
   theme: RoomTheme;
   code: string;
@@ -62,7 +67,7 @@ export class RoomStore {
       [id, Buffer.byteLength(JSON.stringify(record), 'utf8')],
     ));
     const boardBytes = Array.from(recordSizes.values()).reduce((sum, size) => sum + size, 0);
-    if (this.totalBoardBytes + boardBytes > MAX_TOTAL_BOARD_BYTES) {
+    if (!this.isPremium(roomId) && this.totalBoardBytes + boardBytes > MAX_TOTAL_BOARD_BYTES) {
       this.pruneIdleRooms(Date.now(), true);
       if (this.totalBoardBytes + boardBytes > MAX_TOTAL_BOARD_BYTES) {
         throw new Error('Insufficient memory to open a saved room');
@@ -77,7 +82,10 @@ export class RoomStore {
 
   roomPremiumChanged(roomId: string): void {
     const room = this.getRoom(roomId);
-    if (room) this.refreshActivity(room);
+    if (room) {
+      room.snapshotRevision = snapshotEpoch + '-' + ++nextSnapshot;
+      this.refreshActivity(room);
+    }
   }
 
   refreshOccupiedRooms(): void {
@@ -97,7 +105,12 @@ export class RoomStore {
 
   persistRoom(roomId: string): void {
     const room = this.getRoom(roomId);
-    if (room) this.storage?.queue(room);
+    if (room) this.saveContent(room);
+  }
+
+  private saveContent(room: RoomData): void {
+    room.snapshotRevision = snapshotEpoch + '-' + ++nextSnapshot;
+    this.storage?.queue(room);
   }
 
   async settleRuns(): Promise<void> {
@@ -115,6 +128,7 @@ export class RoomStore {
     if (!room) {
       room = {
         roomId,
+        snapshotRevision: snapshotEpoch + '-' + ++nextSnapshot,
         admissionLocked: false,
         theme: 'dark',
         code: DEFAULT_PYTHON_CODE,
@@ -257,7 +271,7 @@ export class RoomStore {
     const room = this.getOrCreateRoom(roomId);
     room.code = code;
     room.lastActivityAt = Date.now();
-    this.storage?.queue(room);
+    this.saveContent(room);
   }
 
   applyBoardDiff(roomId: string, input: unknown): BoardRecordsDiff | null {
@@ -289,7 +303,7 @@ export class RoomStore {
       const size = Buffer.byteLength(JSON.stringify(record), 'utf8');
       const addedBytes = size - (room.boardRecordSizes.get(id) ?? 0);
       if (addedBytes > 0 && (room.boardBytes + addedBytes > limits.boardBytes ||
-          this.totalBoardBytes + addedBytes > MAX_TOTAL_BOARD_BYTES)) return;
+          (!this.isPremium(roomId) && this.totalBoardBytes + addedBytes > MAX_TOTAL_BOARD_BYTES))) return;
 
       room.boardRecords[id] = record;
       room.boardRecordSizes.set(id, size);
@@ -312,7 +326,7 @@ export class RoomStore {
     }
 
     const hasChanges = Object.values(accepted).some((records) => Object.keys(records).length > 0);
-    if (hasChanges) this.storage?.queue(room);
+    if (hasChanges) this.saveContent(room);
     return hasChanges ? accepted : null;
   }
 
@@ -324,7 +338,7 @@ export class RoomStore {
       room.terminal.splice(0, room.terminal.length - limit);
     }
     room.lastActivityAt = Date.now();
-    this.storage?.queue(room);
+    this.saveContent(room);
   }
 
   clearTerminal(roomId: string): void {
@@ -332,14 +346,14 @@ export class RoomStore {
     room.terminal = [];
     room.lastExitCode = null;
     room.lastActivityAt = Date.now();
-    this.storage?.queue(room);
+    this.saveContent(room);
   }
 
   updateTheme(roomId: string, theme: RoomTheme): RoomTheme {
     const room = this.getOrCreateRoom(roomId);
     room.theme = theme;
     room.lastActivityAt = Date.now();
-    this.storage?.queue(room);
+    this.saveContent(room);
     return room.theme;
   }
 
@@ -347,18 +361,25 @@ export class RoomStore {
     return Array.from(room.participants.values());
   }
 
-  serializeRoomState(room: RoomData, self: RoomParticipant): RoomStatePayload {
+  serializeRoomContent(room: RoomData): RoomBootstrap {
     return {
       roomId: room.roomId,
+      snapshotRevision: room.snapshotRevision,
       theme: room.theme,
       code: room.code,
       boardRecords: room.boardRecords,
       terminal: room.terminal,
       isRunning: room.isRunning,
       lastExitCode: room.lastExitCode,
+      premium: this.isPremium(room.roomId),
+    };
+  }
+
+  serializeRoomState(room: RoomData, self: RoomParticipant): RoomStatePayload {
+    return {
+      ...this.serializeRoomContent(room),
       participantCount: room.participants.size,
       self,
-      premium: this.isPremium(room.roomId),
       participants: this.getParticipantsList(room),
     };
   }

@@ -312,14 +312,16 @@ export function Whiteboard({
       unsubscribeCameraRef.current = null;
       unsubscribeRoomRef.current?.();
       unsubscribeRoomRef.current = null;
+      assets.releaseLocalFiles();
       editorRef.current = null;
     };
-  }, []);
+  }, [assets]);
 
   const handleMount = useCallback(
     (editor: Editor) => {
       editorRef.current = editor;
       editor.user.updateUserPreferences({ colorScheme: themeRef.current, locale: 'ru' });
+      editor.updateInstanceState({ isReadonly: readOnlyRef.current });
       setZoomPercent(Math.round(editor.getZoomLevel() * 100));
 
       unsubscribeRoomRef.current?.();
@@ -364,9 +366,9 @@ export function Whiteboard({
           };
 
           const loaded: TLAsset[] = [];
-          // Keep the pasted group in order and leave upload capacity for other participants.
-          for (let offset = 0; offset < files.length; offset += 2) {
-            const group = await Promise.all(files.slice(offset, offset + 2).map(loadFile));
+          const parallelFiles = Number.isFinite(limitsRef.current.filesPerPaste) ? 2 : files.length;
+          for (let offset = 0; offset < files.length; offset += parallelFiles) {
+            const group = await Promise.all(files.slice(offset, offset + parallelFiles).map(loadFile));
             loaded.push(...group.filter((asset): asset is TLAsset => asset !== undefined));
           }
           if (editorRef.current === editor && !editor.getIsReadonly() && editor.getCurrentPageId() === pageId) {
@@ -399,7 +401,9 @@ export function Whiteboard({
           if (!hasChanges(diff)) return;
           mergeDiffs(pendingOutboundRef.current, diff);
 
-          if (flushTimerRef.current === null) {
+          if (!Number.isFinite(limitsRef.current.boardUpdateBytes)) {
+            flushOutbound();
+          } else if (flushTimerRef.current === null) {
             flushTimerRef.current = window.setTimeout(flushOutbound, 40);
           }
         },
@@ -475,6 +479,7 @@ export function Whiteboard({
       <Tldraw
         assets={assets}
         maxAssetSize={PREMIUM_ROOM_LIMITS.imageBytes}
+        maxImageDimension={Number.POSITIVE_INFINITY}
         onMount={handleMount}
         overrides={boardShortcuts}
         autoFocus={false}

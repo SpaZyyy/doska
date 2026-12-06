@@ -40,21 +40,23 @@ export const STANDARD_ROOM_LIMITS: Readonly<RoomLimits> = {
   idleMs: STANDARD_IDLE_MS,
 };
 
+const unlimited = Number.POSITIVE_INFINITY;
+
 export const PREMIUM_ROOM_LIMITS: Readonly<RoomLimits> = {
-  imageBytes: 40 * MiB,
-  roomImageBytes: 256 * MiB,
-  boardBytes: 48 * MiB,
-  boardUpdateBytes: 20 * MiB,
-  boardRecords: 20_000,
-  shapesPerPage: 16_000,
-  pages: 160,
-  filesPerPaste: 400,
-  codeBytes: 500 * KiB,
-  executionMs: 45_000,
-  pythonMemoryBytes: 128 * MiB,
-  outputBytes: 256 * KiB,
-  terminalEntries: 1600,
-  editorSelections: 128,
+  imageBytes: unlimited,
+  roomImageBytes: unlimited,
+  boardBytes: unlimited,
+  boardUpdateBytes: unlimited,
+  boardRecords: unlimited,
+  shapesPerPage: unlimited,
+  pages: unlimited,
+  filesPerPaste: unlimited,
+  codeBytes: unlimited,
+  executionMs: unlimited,
+  pythonMemoryBytes: unlimited,
+  outputBytes: unlimited,
+  terminalEntries: unlimited,
+  editorSelections: unlimited,
   idleMs: null,
 };
 

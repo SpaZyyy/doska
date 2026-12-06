@@ -9,8 +9,7 @@ export interface TerminalEntry {
 }
 
 export const BOARD_ASSET_PREFIX = '/api/board-assets/';
-export const MAX_BOARD_IMAGE_PREVIEW_BYTES = 128 * 1024;
-export const BOARD_IMAGE_PREVIEW_TYPES: ReadonlySet<string> = new Set([
+export const BOARD_RASTER_IMAGE_TYPES: ReadonlySet<string> = new Set([
   'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/apng', 'image/avif',
 ]);
 
@@ -95,6 +94,8 @@ export interface RoomStatePayload {
   boardRecords: Record<string, unknown>;
   boardPreviews?: BoardImagePreview[];
   boardUploadToken?: string | null;
+  snapshotRevision?: string;
+  reuseBootstrap?: boolean;
   terminal: TerminalEntry[];
   isRunning: boolean;
   lastExitCode: number | null;
@@ -104,6 +105,9 @@ export interface RoomStatePayload {
   premium?: boolean;
   participants: RoomParticipant[];
 }
+
+export type RoomBootstrap = Pick<RoomStatePayload,
+  'roomId' | 'theme' | 'code' | 'boardRecords' | 'terminal' | 'isRunning' | 'lastExitCode' | 'premium' | 'snapshotRevision'>;
 
 export interface ThemeChangePayload {
   roomId: string;

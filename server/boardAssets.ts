@@ -7,18 +7,16 @@ import { open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import express from 'express';
-import { BOARD_ASSET_PREFIX, BOARD_IMAGE_PREVIEW_TYPES, isValidRoomId, MAX_BOARD_IMAGE_PREVIEW_BYTES, type BoardImagePreview } from '../shared/protocol.ts';
+import { BOARD_ASSET_PREFIX, BOARD_RASTER_IMAGE_TYPES, isValidRoomId } from '../shared/protocol.ts';
 import { STANDARD_ROOM_LIMITS, type RoomLimits } from '../shared/roomLimits.ts';
 
 const MEDIA_TYPES = new Set([
-  ...BOARD_IMAGE_PREVIEW_TYPES, 'image/svg+xml',
+  ...BOARD_RASTER_IMAGE_TYPES, 'image/svg+xml',
   'video/mp4', 'video/webm', 'video/quicktime',
 ]);
 const MAX_TOTAL_BYTES = 1024 ** 3;
 const MAX_FILES = 4096;
 const MAX_PARALLEL_UPLOADS = 4;
-const MAX_PREVIEW_BYTES_PER_EVENT = 256 * 1024;
-const MAX_PREVIEWS_PER_EVENT = 8;
 const MEDIA_ID = /^[a-f0-9]{32}$/;
 
 function storageRoot(): string {
@@ -42,7 +40,10 @@ export class BoardAssets {
   private readonly uploaders = new Map<string, (roomId: string) => boolean>();
   private directory: string | null = null;
   private totalBytes = 0;
-  private activeUploads = 0;
+  private standardUploads = 0;
+  private priorityUploads = 0;
+  private priorityIdle: Promise<void> | undefined;
+  private finishPriority?: () => void;
 
   constructor(
     private readonly limitsFor: (roomId: string) => Readonly<RoomLimits> = () => STANDARD_ROOM_LIMITS,
@@ -66,25 +67,22 @@ export class BoardAssets {
     this.files.get(src.slice(BOARD_ASSET_PREFIX.length))?.rooms.add(roomId);
   }
 
-  imagePreviews(sources: Iterable<string | null>): BoardImagePreview[] {
-    const previews: BoardImagePreview[] = [];
-    let remaining = MAX_PREVIEW_BYTES_PER_EVENT;
-    for (const src of new Set(sources)) {
-      if (!src?.startsWith(BOARD_ASSET_PREFIX)) continue;
-      const file = this.files.get(src.slice(BOARD_ASSET_PREFIX.length));
-      if (!file || file.size > MAX_BOARD_IMAGE_PREVIEW_BYTES || file.size > remaining ||
-          !BOARD_IMAGE_PREVIEW_TYPES.has(file.mediaType)) continue;
-      try {
-        const bytes = readFileSync(file.path);
-        if (bytes.length !== file.size) continue;
-        previews.push({ src, dataUrl: `data:${file.mediaType};base64,${bytes.toString('base64')}` });
-        remaining -= bytes.length;
-        if (previews.length >= MAX_PREVIEWS_PER_EVENT || remaining === 0) break;
-      } catch {
-        // The authoritative file URL is still present in the board record.
-      }
+  private startUpload(priority: boolean): () => void {
+    if (!priority) {
+      this.standardUploads += 1;
+      return () => { this.standardUploads -= 1; };
     }
-    return previews;
+
+    if (this.priorityUploads++ === 0) {
+      this.priorityIdle = new Promise((resolve) => { this.finishPriority = resolve; });
+    }
+    return () => {
+      if (--this.priorityUploads === 0) {
+        this.priorityIdle = undefined;
+        this.finishPriority?.();
+        this.finishPriority = undefined;
+      }
+    };
   }
 
   archiveRoomAssets(roomId: string, sources: Iterable<string | null>): void {
@@ -254,12 +252,13 @@ export class BoardAssets {
         tooLarge();
         return;
       }
-      if (this.activeUploads >= MAX_PARALLEL_UPLOADS) {
+      const priority = !Number.isFinite(limit);
+      if (!priority && this.standardUploads >= MAX_PARALLEL_UPLOADS) {
         res.set('Retry-After', '1').status(429).json({ message: 'Слишком много загрузок. Попробуйте ещё раз.' });
         return;
       }
 
-      this.activeUploads++;
+      const finish = this.startUpload(priority);
       const id = randomBytes(16).toString('hex');
       let path: string | undefined;
       try {
@@ -271,6 +270,8 @@ export class BoardAssets {
         let size = 0;
         try {
           for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+            while (!priority && this.priorityIdle) await this.priorityIdle;
+            if (req.aborted) return;
             size += chunk.length;
             if (size > limit) {
               req.resume();
@@ -305,7 +306,12 @@ export class BoardAssets {
         if (stored === id) path = undefined;
         res.status(201).json({ src: BOARD_ASSET_PREFIX + stored });
       } catch (error) {
-        if (!req.destroyed || req.complete) next(error);
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOSPC' || code === 'EDQUOT') {
+          if (!res.headersSent) res.status(507).json({ message: 'На сервере закончилось место для файла.' });
+        } else if (!req.destroyed || req.complete) {
+          next(error);
+        }
       } finally {
         if (path) {
           try {
@@ -314,7 +320,7 @@ export class BoardAssets {
             console.error('Could not remove an unfinished board upload:', error);
           }
         }
-        this.activeUploads--;
+        finish();
       }
     });
 
@@ -347,8 +353,9 @@ export class BoardAssets {
       roomBytes += file.size;
     }
 
-    if (this.files.size >= MAX_FILES || roomBytes + size > this.limitsFor(roomId).roomImageBytes ||
-        this.totalBytes + size > MAX_TOTAL_BYTES) return null;
+    const roomLimit = this.limitsFor(roomId).roomImageBytes;
+    if (Number.isFinite(roomLimit) && (this.files.size >= MAX_FILES ||
+        roomBytes + size > roomLimit || this.totalBytes + size > MAX_TOTAL_BYTES)) return null;
 
     this.files.set(id, { size, mediaType, hash, path, rooms: new Set([roomId]), archivedRooms: new Set() });
     this.totalBytes += size;

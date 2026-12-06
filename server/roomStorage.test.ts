@@ -11,7 +11,7 @@ import { createBackendServer } from './index.ts';
 import { RoomStorage } from './roomStorage.ts';
 import { roomLimits, STANDARD_IDLE_MS } from '../shared/roomLimits.ts';
 import { RoomStore } from './roomStore.ts';
-import { DEFAULT_PYTHON_CODE, type BoardImagePreview, type RoomStatePayload } from '../shared/protocol.ts';
+import { DEFAULT_PYTHON_CODE, type RoomStatePayload } from '../shared/protocol.ts';
 
 function next<T>(socket: Socket, event: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -69,6 +69,7 @@ test('ordinary and premium rooms restore board content and media until their ret
     const base = `http://127.0.0.1:${address.port}`;
     return {
       base,
+      readRoomBootstrap: backend.readRoomBootstrap,
       async connect() {
         const socket = io(base, { autoConnect: false, transports: ['websocket'] });
         connectedSockets.push(socket);
@@ -127,9 +128,9 @@ test('ordinary and premium rooms restore board content and media until their ret
     type: 'image',
     props: { src, name: 'lesson.png', w: 1, h: 1, mimeType: 'image/png', isAnimated: false },
   }) as TLImageAsset;
-  const boardUpdate = next<{ imagePreviews: BoardImagePreview[] }>(reader, 'board-change');
+  const boardUpdate = next(reader, 'board-change');
   writer.emit('board-change', { changes: { added: { [page.id]: page, [image.id]: image } } });
-  assert.deepEqual((await boardUpdate).imagePreviews, [{ src, dataUrl: 'data:image/png;base64,' + bytes.toString('base64') }]);
+  await boardUpdate;
 
   const save = await before.authenticate();
   assert.equal((await save(roomId + '/premium', { premium: true })).status, 204);
@@ -157,17 +158,21 @@ test('ordinary and premium rooms restore board content and media until their ret
   const sixDaysAgo = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000);
   await utimes(ordinarySnapshot, sixDaysAgo, sixDaysAgo);
   const after = await start();
+  const boot = after.readRoomBootstrap(standardId);
+  assert.equal(boot?.code, 'print("ordinary")');
+  assert.ok(boot?.snapshotRevision);
   const fastJoin = io(after.base, {
     autoConnect: false,
     transports: ['websocket'],
-    auth: { roomId: standardId, name: 'Участник' },
+    auth: { roomId: standardId, name: 'Участник', bootstrapRevision: boot.snapshotRevision },
   });
   const joined = next<RoomStatePayload>(fastJoin, 'room-state');
   fastJoin.connect();
   try {
     const saved = await joined;
     assert.equal(saved.roomId, standardId);
-    assert.equal(saved.code, 'print("ordinary")');
+    assert.equal(saved.reuseBootstrap, true);
+    assert.deepEqual(saved.boardRecords, {});
     assert.equal(saved.self.name, 'Участник');
   } finally {
     fastJoin.disconnect();
@@ -177,7 +182,6 @@ test('ordinary and premium rooms restore board content and media until their ret
   assert.equal(state.premium, true);
   assert.deepEqual(state.boardRecords, { [page.id]: page, [image.id]: image });
   assert.equal(state.code, code);
-  assert.deepEqual(state.boardPreviews, [{ src, dataUrl: 'data:image/png;base64,' + bytes.toString('base64') }]);
   const restoredImage = await fetch(after.base + src);
   assert.equal(restoredImage.status, 200);
   assert.deepEqual(Buffer.from(await restoredImage.arrayBuffer()), bytes);
@@ -195,6 +199,7 @@ test('ordinary and premium rooms restore board content and media until their ret
   const olderThanOneWeek = new Date(Date.now() - STANDARD_IDLE_MS - 60_000);
   await utimes(ordinarySnapshot, olderThanOneWeek, olderThanOneWeek);
   const third = await start();
+  assert.equal(third.readRoomBootstrap(roomId), undefined);
   const locked = await third.connect();
   const denied = next<{ message: string }>(locked, 'room-error');
   locked.emit('join-room', roomId);

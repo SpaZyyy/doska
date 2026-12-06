@@ -1,4 +1,4 @@
-import type { BoardImagePreview, BoardRecordsDiff } from '../../shared/protocol';
+import type { BoardImagePreview, BoardRecordsDiff, RoomBootstrap } from '../../shared/protocol';
 
 interface BoardSnapshot {
   records: Record<string, unknown>;
@@ -47,3 +47,16 @@ export function createRoomBoard() {
 }
 
 export type RoomBoard = ReturnType<typeof createRoomBoard>;
+
+export function readRoomBootstrap(roomId: string): RoomBootstrap | null {
+  const element = document.getElementById('room-bootstrap');
+  if (!element?.textContent) return null;
+  try {
+    const room = JSON.parse(element.textContent) as RoomBootstrap;
+    return room.roomId === roomId ? room : null;
+  } catch {
+    return null;
+  } finally {
+    element.remove();
+  }
+}

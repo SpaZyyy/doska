@@ -3,10 +3,11 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'node:util';
-import { gzip } from 'node:zlib';
+import { brotliCompress, constants as compression, gzip } from 'node:zlib';
 import {defineConfig} from 'vite';
 
 const gzipFile = promisify(gzip);
+const brotliFile = promisify(brotliCompress);
 
 export default defineConfig(() => {
   return {
@@ -41,7 +42,14 @@ export default defineConfig(() => {
           await Promise.all(files.filter((file) => /\.(?:js|css)$/.test(file)).map(async (file) => {
             const filename = path.join(directory, file);
             const content = await fs.promises.readFile(filename);
-            await fs.promises.writeFile(filename + '.gz', await gzipFile(content));
+            const [gz, br] = await Promise.all([
+              gzipFile(content),
+              brotliFile(content, { params: { [compression.BROTLI_PARAM_QUALITY]: 5 } }),
+            ]);
+            await Promise.all([
+              fs.promises.writeFile(filename + '.gz', gz),
+              fs.promises.writeFile(filename + '.br', br),
+            ]);
           }));
         },
       },

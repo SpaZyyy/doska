@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { constants as bufferLimits } from 'node:buffer';
+import { totalmem } from 'node:os';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { TLRecord } from '@tldraw/tlschema';
 import { Server as SocketIOServer } from 'socket.io';
@@ -20,7 +22,6 @@ import {
   type TerminalOutputPayload,
   type ThemeChangePayload,
 } from '../shared/protocol.ts';
-import { PREMIUM_ROOM_LIMITS } from '../shared/roomLimits.ts';
 import { runPythonCode } from './pythonRunner.ts';
 import type { RoomData, RoomStore } from './roomStore.ts';
 import type { ModerationStore } from './moderation.ts';
@@ -49,7 +50,8 @@ export function attachSocketServer(
       methods: ['GET', 'POST'],
       credentials: true,
     },
-    maxHttpBufferSize: PREMIUM_ROOM_LIMITS.boardUpdateBytes,
+    // A single transport packet still needs to fit in a JavaScript string.
+    maxHttpBufferSize: Math.min(bufferLimits.MAX_STRING_LENGTH, totalmem()),
     perMessageDeflate: {
       threshold: 16 * 1024,
       clientNoContextTakeover: true,
@@ -59,7 +61,7 @@ export function attachSocketServer(
     },
   });
 
-  let activeRuns = 0;
+  let standardRuns = 0;
 
   const cleanIdleRooms = () => {
     store.refreshOccupiedRooms();
@@ -92,16 +94,17 @@ export function attachSocketServer(
     if (fresh) headers['Set-Cookie'] = moderation.identityCookie(userId);
   });
 
-  const sendRoomState = (room: RoomData, participant: RoomParticipant) => {
+  const sendRoomState = (room: RoomData, participant: RoomParticipant, bootstrapRevision?: unknown) => {
     const socket = io.sockets.sockets.get(participant.socketId);
     if (!socket) return;
     const permissions = moderation.permissionsFor(room.roomId, participant.userId);
-    const boardPreviews = boardAssets.imagePreviews(boardAssetSources(Object.values(room.boardRecords).reverse()));
+    const state = store.serializeRoomState(room, participant);
+    const reuseBootstrap = bootstrapRevision === room.snapshotRevision;
     socket.emit('room-state', {
-      ...store.serializeRoomState(room, participant),
+      ...state,
+      ...(reuseBootstrap && { boardRecords: {}, code: '', terminal: [], reuseBootstrap: true }),
       permissions,
       boardUploadToken: permissions.draw ? socket.data.boardUploadToken : null,
-      boardPreviews,
     } satisfies RoomStatePayload);
   };
 
@@ -150,13 +153,15 @@ export function attachSocketServer(
       currentRoomId = null;
     };
 
-    const joinRoom = (rawPayload: unknown) => {
+    const joinRoom = (rawPayload: unknown, fromHandshake = false) => {
       let rawRoomId: unknown = rawPayload;
       let preferredName: string | null | undefined;
+      let bootstrapRevision: unknown;
 
       if (rawPayload && typeof rawPayload === 'object') {
-        const obj = rawPayload as { roomId?: unknown; name?: unknown };
+        const obj = rawPayload as { roomId?: unknown; name?: unknown; bootstrapRevision?: unknown };
         rawRoomId = obj.roomId;
+        if (fromHandshake) bootstrapRevision = obj.bootstrapRevision;
         if (typeof obj.name === 'string') preferredName = obj.name;
       }
 
@@ -192,12 +197,12 @@ export function attachSocketServer(
       );
 
       // Send full authoritative room state to the newly joined participant
-      sendRoomState(room, participant);
+      sendRoomState(room, participant, bootstrapRevision);
 
       // Notify everyone in the room of updated participant list
       broadcastUsers(rawRoomId);
     };
-    socket.on('join-room', joinRoom);
+    socket.on('join-room', (payload: unknown) => joinRoom(payload));
 
     socket.on('update-user-name', (payload: unknown) => {
       if (!currentRoomId || !payload || typeof payload !== 'object') return;
@@ -336,7 +341,9 @@ export function attachSocketServer(
     socket.on('board-change', (payload: unknown) => {
       if (!currentRoomId || !allowed(currentRoomId, 'draw') || !payload || typeof payload !== 'object') return;
       const { changes } = payload as { changes?: unknown };
-      if (!changes || Buffer.byteLength(JSON.stringify(changes), 'utf8') > store.limitsFor(currentRoomId).boardUpdateBytes) return;
+      if (!changes) return;
+      const limit = store.limitsFor(currentRoomId).boardUpdateBytes;
+      if (Number.isFinite(limit) && Buffer.byteLength(JSON.stringify(changes), 'utf8') > limit) return;
       const diff = store.applyBoardDiff(currentRoomId, changes);
       if (!diff) return;
 
@@ -347,7 +354,6 @@ export function attachSocketServer(
       socket.to(currentRoomId).emit('board-change', {
         roomId: currentRoomId,
         changes: diff,
-        imagePreviews: boardAssets.imagePreviews(sources),
         senderId: socket.id,
       });
     });
@@ -382,9 +388,10 @@ export function attachSocketServer(
           : room.code;
 
       const limits = store.limitsFor(roomId);
+      const premium = !Number.isFinite(limits.executionMs);
       const errorMessage = Buffer.byteLength(rawCode, 'utf8') > limits.codeBytes
         ? `Ошибка: размер кода превышает ${limits.codeBytes / 1024} КБ.\n`
-        : activeRuns >= MAX_CONCURRENT_PYTHON_RUNS
+        : !premium && standardRuns >= MAX_CONCURRENT_PYTHON_RUNS
           ? 'Все среды Python заняты. Повторите запуск через несколько секунд.\n'
           : null;
       if (errorMessage) {
@@ -403,7 +410,7 @@ export function attachSocketServer(
         store.updateCode(roomId, rawCode);
         socket.to(roomId).emit('code-change', { roomId, code: rawCode, senderId: socket.id });
       }
-      activeRuns += 1;
+      if (!premium) standardRuns += 1;
       room.isRunning = true;
       room.lastExitCode = null;
       store.clearTerminal(roomId);
@@ -420,6 +427,7 @@ export function attachSocketServer(
         maxCodeBytes: limits.codeBytes,
         maxOutputBytes: limits.outputBytes,
         memoryBytes: limits.pythonMemoryBytes,
+        prioritize: premium,
         onChunk: (stream, text) => {
           const entry: TerminalEntry = {
             id: crypto.randomUUID(),
@@ -437,7 +445,7 @@ export function attachSocketServer(
       room.activeRunUserId = userId;
 
       handle.done
-        .finally(() => { activeRuns -= 1; })
+        .finally(() => { if (!premium) standardRuns -= 1; })
         .then((result) => {
           room.isRunning = false;
           room.activeRun = null;
@@ -452,8 +460,8 @@ export function attachSocketServer(
             timedOut: result.timedOut,
             outputTruncated: result.outputTruncated,
             durationMs: result.durationMs,
-            timeoutMs: limits.executionMs,
-            maxOutputBytes: limits.outputBytes,
+            timeoutMs: Number.isFinite(limits.executionMs) ? limits.executionMs : undefined,
+            maxOutputBytes: Number.isFinite(limits.outputBytes) ? limits.outputBytes : undefined,
           };
           io.to(roomId).emit('execution-finished', finishedPayload);
         })
@@ -487,7 +495,7 @@ export function attachSocketServer(
       leaveCurrentRoom();
     });
 
-    if (socket.handshake.auth.roomId !== undefined) joinRoom(socket.handshake.auth);
+    if (socket.handshake.auth.roomId !== undefined) joinRoom(socket.handshake.auth, true);
   });
 
   const notifications: ModerationNotifications = {

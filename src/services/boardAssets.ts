@@ -2,49 +2,35 @@ import { inlineBase64AssetStore, type TLAssetStore } from 'tldraw';
 import type { Socket } from 'socket.io-client';
 import {
   BOARD_ASSET_PREFIX,
-  BOARD_IMAGE_PREVIEW_TYPES,
-  MAX_BOARD_IMAGE_PREVIEW_BYTES,
   type BoardImagePreview,
 } from '../../shared/protocol';
 import { getBoardServerUrl } from './socket';
 
-const MAX_PREVIEW_CACHE_SIZE = 4 * 1024 * 1024;
-
 export class BoardImageUploadError extends Error {}
-
-function readSmallPreview(file: File): Promise<string | null> {
-  if (file.size > MAX_BOARD_IMAGE_PREVIEW_BYTES || !BOARD_IMAGE_PREVIEW_TYPES.has(file.type)) {
-    return Promise.resolve(null);
-  }
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
-    reader.readAsDataURL(file);
-  });
-}
 
 export function createBoardAssetStore(
   getConnection: () => { socket: Socket | null; roomId: string; imageBytes: number; uploadToken: string | null },
-): TLAssetStore & { rememberPreviews: (items: readonly BoardImagePreview[]) => void } {
-  const previews = new Map<string, string>();
-  let previewSize = 0;
-
-  const rememberPreviews = (items: readonly BoardImagePreview[]) => {
-    for (const { src, dataUrl } of items) {
-      if (!src.startsWith(BOARD_ASSET_PREFIX) || previews.has(src) || dataUrl.length > MAX_PREVIEW_CACHE_SIZE) continue;
-      while (previewSize + dataUrl.length > MAX_PREVIEW_CACHE_SIZE) {
-        const oldest = previews.entries().next().value;
-        if (!oldest) break;
-        previewSize -= oldest[1].length;
-        previews.delete(oldest[0]);
-      }
-      previews.set(src, dataUrl);
-      previewSize += dataUrl.length;
-    }
-  };
+): TLAssetStore & {
+  rememberPreviews: (items: readonly BoardImagePreview[]) => void;
+  releaseLocalFiles: () => void;
+} {
+  const localFiles = new Map<string, string>();
+  let generation = 0;
 
   return {
-    rememberPreviews,
+    rememberPreviews(items) {
+      // Compatibility with a room snapshot already in flight from an earlier server version.
+      for (const { src, dataUrl } of items) {
+        if (src.startsWith(BOARD_ASSET_PREFIX) && !localFiles.has(src)) localFiles.set(src, dataUrl);
+      }
+    },
+    releaseLocalFiles() {
+      generation += 1;
+      for (const url of localFiles.values()) {
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+      }
+      localFiles.clear();
+    },
     async upload(asset, file, signal) {
       if (asset.type !== 'image' && asset.type !== 'video') return inlineBase64AssetStore.upload(asset, file, signal);
 
@@ -60,7 +46,7 @@ export function createBoardAssetStore(
       }
       if (!token) throw new BoardImageUploadError('Загрузка недоступна без права рисования.');
 
-      const preview = readSmallPreview(file);
+      const currentGeneration = generation;
       const url = new URL(BOARD_ASSET_PREFIX + encodeURIComponent(roomId), getBoardServerUrl());
       const upload = () => fetch(url, {
         method: 'POST',
@@ -85,15 +71,16 @@ export function createBoardAssetStore(
       if (!response.ok || !result?.src?.startsWith(BOARD_ASSET_PREFIX)) {
         throw new BoardImageUploadError(result?.message ?? 'Сервер не принял файл.');
       }
-      const dataUrl = await preview;
-      if (dataUrl) rememberPreviews([{ src: result.src, dataUrl }]);
+      if (file.type !== 'image/svg+xml' && currentGeneration === generation && !localFiles.has(result.src)) {
+        localFiles.set(result.src, URL.createObjectURL(file));
+      }
       return { src: result.src };
     },
 
     resolve(asset, context) {
       const src = asset.props.src;
       if (!src?.startsWith(BOARD_ASSET_PREFIX)) return src;
-      const preview = context.shouldResolveToOriginal ? undefined : previews.get(src);
+      const preview = context.shouldResolveToOriginal ? undefined : localFiles.get(src);
       return preview ?? new URL(src, getBoardServerUrl()).href;
     },
   };

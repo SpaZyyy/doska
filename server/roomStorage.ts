@@ -121,7 +121,10 @@ export class RoomStorage {
   }
 
   private async writePending(): Promise<void> {
-    for (const [roomId, room] of Array.from(this.pending)) {
+    const pending = Array.from(this.pending).sort(([first], [second]) =>
+      Number(this.idleLimit(second) === null) - Number(this.idleLimit(first) === null),
+    );
+    for (const [roomId, room] of pending) {
       if (this.pending.get(roomId) !== room) continue;
       this.pending.delete(roomId);
       this.writing.add(roomId);

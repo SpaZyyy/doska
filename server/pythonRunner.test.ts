@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PREMIUM_ROOM_LIMITS } from '../shared/roomLimits.ts';
 import { runPythonCode } from './pythonRunner.ts';
 
 test('executes valid Python 3 code and streams UTF-8 stdout', async () => {
@@ -109,4 +110,24 @@ test('gives each run its own workspace and exposes only the Python runtime', asy
   );
   assert.equal((await second.done).exitCode, 0);
   assert.equal(stdout.join('').trim(), '/tmp False False');
+});
+
+test('priority Python runs keep their full output and can use more than the old premium quotas', async () => {
+  const limits = PREMIUM_ROOM_LIMITS;
+  const code = '#' + 'x'.repeat(550 * 1024) + '\n' +
+    'import os\nassert os.getpriority(os.PRIO_PROCESS, 0) <= 0\n' +
+    'memory = bytearray(144 * 1024 * 1024)\nprint("x" * (320 * 1024))';
+  let outputBytes = 0;
+  const handle = runPythonCode(code, {
+    prioritize: true,
+    timeoutMs: limits.executionMs,
+    maxCodeBytes: limits.codeBytes,
+    maxOutputBytes: limits.outputBytes,
+    memoryBytes: limits.pythonMemoryBytes,
+    onChunk: (stream, text) => { if (stream === 'stdout') outputBytes += Buffer.byteLength(text); },
+  });
+  const result = await handle.done;
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.outputTruncated, false);
+  assert.equal(outputBytes, 320 * 1024 + 1);
 });

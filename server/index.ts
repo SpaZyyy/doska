@@ -5,6 +5,7 @@ import http, { type Server as HttpServer } from 'node:http';
 import { attachSocketServer } from './socketHandler.ts';
 import { createAdminRouter } from './admin.ts';
 import { ModerationStore } from './moderation.ts';
+import { isValidRoomId, type RoomBootstrap } from '../shared/protocol.ts';
 import { roomLimits } from '../shared/roomLimits.ts';
 import { BoardAssets } from './boardAssets.ts';
 import { roomStorageDirectory, RoomStorage } from './roomStorage.ts';
@@ -15,6 +16,7 @@ export interface BackendServerContext {
   httpServer: HttpServer;
   disposeBoardAssets: () => void;
   shutdown: () => Promise<void>;
+  readRoomBootstrap: (roomId: unknown, cookie?: string) => RoomBootstrap | undefined;
 }
 
 export function createBackendServer(): BackendServerContext {
@@ -67,5 +69,18 @@ export function createBackendServer(): BackendServerContext {
     res.json({ ok: true, runtime: 'python3', timestamp: Date.now() });
   });
 
-  return { app, httpServer, disposeBoardAssets, shutdown };
+  const readRoomBootstrap = (roomId: unknown, cookie?: string) => {
+    if (!isValidRoomId(roomId)) return;
+    const userId = moderation.readIdentity(cookie);
+    if (userId && moderation.isBanned(userId)) return;
+
+    try {
+      const room = store.restoreRoom(roomId);
+      if (room && !room.admissionLocked) return store.serializeRoomContent(room);
+    } catch (error) {
+      console.error('Could not preload saved room:', roomId, error);
+    }
+  };
+
+  return { app, httpServer, disposeBoardAssets, shutdown, readRoomBootstrap };
 }

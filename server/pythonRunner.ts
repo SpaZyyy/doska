@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { freemem, totalmem } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 
 import { STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
@@ -12,6 +13,7 @@ export interface PythonRunOptions {
   maxOutputBytes?: number;
   maxCodeBytes?: number;
   memoryBytes?: number;
+  prioritize?: boolean;
   onChunk: (stream: 'stdout' | 'stderr' | 'system', text: string) => void;
 }
 
@@ -38,19 +40,30 @@ const SANDBOX_ARGS = [
   '--ro-bind', '/usr/bin/prlimit', '/usr/bin/prlimit',
   '--ro-bind', '/usr/lib', '/usr/lib',
   '--ro-bind', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64',
-  '--size', '16777216', '--tmpfs', '/tmp', '--dev', '/dev', '--chdir', '/tmp',
-  '--', '/usr/bin/prlimit',
 ];
+
+const MiB = 1024 ** 2;
+const PythonRuntime = '/usr/bin/bwrap';
+
+function hostMemoryHeadroom(): number {
+  const available = Math.min(freemem(), process.availableMemory?.() ?? freemem());
+  const reserve = Math.max(256 * MiB, totalmem() * 0.1);
+  return Math.floor(available - reserve);
+}
 
 export function runPythonCode(code: string, options: PythonRunOptions): PythonExecutionHandle {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const maxCodeBytes = options.maxCodeBytes ?? MAX_CODE_BYTES;
-  const memoryBytes = options.memoryBytes ?? STANDARD_ROOM_LIMITS.pythonMemoryBytes;
+  const requestedMemory = options.memoryBytes ?? STANDARD_ROOM_LIMITS.pythonMemoryBytes;
+  const memoryBytes = Number.isFinite(requestedMemory) ? requestedMemory : hostMemoryHeadroom();
   const startedAt = Date.now();
 
-  if (Buffer.byteLength(code, 'utf8') > maxCodeBytes) {
-    options.onChunk('system', `Ошибка: размер скрипта превышает допустимый лимит (${maxCodeBytes / 1024} КБ).\n`);
+  const codeExceedsLimit = Buffer.byteLength(code, 'utf8') > maxCodeBytes;
+  if (codeExceedsLimit || memoryBytes < 16 * MiB) {
+    options.onChunk('system', codeExceedsLimit
+      ? `Ошибка: размер скрипта превышает допустимый лимит (${maxCodeBytes / 1024} КБ).\n`
+      : 'На сервере сейчас недостаточно памяти для запуска Python.\n');
     return {
       cancel: () => {},
       done: Promise.resolve({
@@ -63,20 +76,29 @@ export function runPythonCode(code: string, options: PythonRunOptions): PythonEx
     };
   }
 
-  const child = spawn('/usr/bin/bwrap', [
-    ...SANDBOX_ARGS, `--as=${memoryBytes}`,
-    '--nproc=1', '--nofile=64', '--fsize=4194304', '--core=0',
+  const priority = options.prioritize === true;
+  const limits = ['--nproc=1', '--core=0'];
+  if (!priority) limits.push('--nofile=64', '--fsize=4194304');
+  const args = [
+    ...SANDBOX_ARGS, '--size', String(priority ? memoryBytes : 16 * MiB), '--tmpfs', '/tmp',
+    '--dev', '/dev', '--chdir', '/tmp',
+    '--', '/usr/bin/prlimit', `--as=${memoryBytes}`, ...limits,
     '--', '/usr/bin/python3', '-I', '-u', '-',
-  ], {
-    cwd: '/',
-    env: { LANG: 'C.UTF-8' },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  ];
+  const child = spawn(priority ? PythonRuntime : '/usr/bin/nice',
+    priority ? args : ['-n', '10', PythonRuntime, ...args], {
+      cwd: '/',
+      env: { LANG: 'C.UTF-8' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
 
   let cancelled = false;
   let timedOut = false;
   let outputTruncated = false;
+  let memoryExhausted = false;
   let remainingBytes = maxOutputBytes;
+  let bytesSinceMemoryCheck = 0;
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
 
   const cancel = () => {
@@ -84,14 +106,26 @@ export function runPythonCode(code: string, options: PythonRunOptions): PythonEx
   };
 
   const done = new Promise<PythonRunResult>((resolve) => {
-    const timer = setTimeout(() => {
+    const timer = Number.isFinite(timeoutMs) ? setTimeout(() => {
       if (!child.kill('SIGKILL')) return;
       timedOut = true;
       options.onChunk('system', '\n[Прервано: превышен лимит времени — отправлен SIGKILL]\n');
-    }, timeoutMs);
+    }, timeoutMs) : undefined;
 
     const handleData = (stream: 'stdout' | 'stderr') => (chunk: Buffer) => {
-      if (cancelled || timedOut || outputTruncated) return;
+      if (cancelled || timedOut || outputTruncated || memoryExhausted) return;
+
+      if (priority) {
+        bytesSinceMemoryCheck += chunk.length;
+        if (bytesSinceMemoryCheck >= 8 * MiB) {
+          bytesSinceMemoryCheck = 0;
+          if (hostMemoryHeadroom() < 0 && child.kill('SIGKILL')) {
+            memoryExhausted = true;
+            options.onChunk('system', '\n[Выполнение остановлено: на сервере заканчивается память]\n');
+            return;
+          }
+        }
+      }
 
       const accepted = Math.min(remainingBytes, chunk.length);
       remainingBytes -= accepted;

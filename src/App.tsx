@@ -22,7 +22,7 @@ import {
 import { roomLimits } from '../shared/roomLimits';
 import { SplitPane } from './components/SplitPane';
 import { Terminal } from './components/Terminal';
-import { createRoomBoard } from './services/roomBoard';
+import { createRoomBoard, readRoomBootstrap } from './services/roomBoard';
 import { createRoomSocket } from './services/socket';
 import { preloadRoomImages } from './services/roomImages';
 import { formatParticipantCount, resolveOrCreateRoomId } from './utils/splitMath';
@@ -67,8 +67,10 @@ export default function App() {
     return resolved;
   });
 
+  const [bootstrap] = useState(() => readRoomBootstrap(roomId));
+
   // Synchronized room-wide theme (changes for ALL participants in the room)
-  const [theme, setTheme] = useState<RoomTheme>('dark');
+  const [theme, setTheme] = useState<RoomTheme>(bootstrap?.theme ?? 'dark');
 
   const [browserUserId] = useState<string>(() => getOrCreateBrowserUserId());
   const savedNameRef = useRef<string | null>(getSavedUserName());
@@ -92,23 +94,28 @@ export default function App() {
   const [roomError, setRoomError] = useState<{ message: string; blocked?: boolean } | null>(null);
   const [permissions, setPermissions] = useState<RoomPermissions>(DEFAULT_ROOM_PERMISSIONS);
 
-  const [premium, setPremium] = useState(false);
+  const [premium, setPremium] = useState(bootstrap?.premium === true);
   const limits = roomLimits(premium);
   const activeLimits = useRef(limits);
 
   // Code state
-  const [code, setCode] = useState('');
-  const codeRef = useRef('');
+  const [code, setCode] = useState(bootstrap?.code ?? '');
+  const codeRef = useRef(code);
   const [remoteSyncVersion, setRemoteSyncVersion] = useState<number>(0);
 
-  const [roomBoard] = useState(createRoomBoard);
+  const [roomBoard] = useState(() => {
+    const board = createRoomBoard();
+    if (bootstrap) board.replace({ records: bootstrap.boardRecords, previews: [], readOnly: true });
+    return board;
+  });
   const [hasRoomState, setHasRoomState] = useState(false);
   const receivedRoomState = useRef(false);
+  const preloadedRoomImages = useRef(false);
   const [boardUploadGrant, setBoardUploadGrant] = useState<{ socketId: string; token: string } | null>(null);
 
   // Terminal & execution state
-  const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
-  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>(bootstrap?.terminal ?? []);
+  const [isRunning, setIsRunning] = useState(bootstrap?.isRunning ?? false);
   const [lastExecutionResult, setLastExecutionResult] = useState<ExecutionFinishedPayload | null>(
     null
   );
@@ -138,11 +145,22 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    const getRoom = () => ({ roomId, name: savedNameRef.current });
+    const getRoom = () => ({
+      roomId,
+      name: savedNameRef.current,
+      bootstrapRevision: receivedRoomState.current ? undefined : bootstrap?.snapshotRevision,
+    });
     const client = createRoomSocket(getRoom);
     setSocket(client);
 
     let joinFallback: number | undefined;
+    let terminalFrame: number | undefined;
+    let outputBuffer: TerminalEntry[] = [];
+    const resetOutputBuffer = () => {
+      if (terminalFrame !== undefined) window.cancelAnimationFrame(terminalFrame);
+      terminalFrame = undefined;
+      outputBuffer = [];
+    };
     const clearJoinFallback = () => window.clearTimeout(joinFallback);
     client.on('connect', () => {
       setSelfSocketId(client.id ?? null);
@@ -181,20 +199,28 @@ export default function App() {
       if (state.theme === 'dark' || state.theme === 'light') {
         setTheme(state.theme);
       }
-      codeRef.current = state.code;
-      setCode(state.code);
-      setRemoteSyncVersion((v) => v + 1);
-      const previews = state.boardPreviews ?? [];
-      if (!receivedRoomState.current) {
-        preloadRoomImages(state.boardRecords, previews);
-        receivedRoomState.current = true;
+      if (!state.reuseBootstrap || !bootstrap) {
+        codeRef.current = state.code;
+        setCode(state.code);
+        setRemoteSyncVersion((v) => v + 1);
+        const previews = state.boardPreviews ?? [];
+        if (!preloadedRoomImages.current) {
+          preloadRoomImages(state.boardRecords, previews);
+          preloadedRoomImages.current = true;
+        }
+        roomBoard.replace({
+          records: state.boardRecords,
+          previews,
+          readOnly: !nextPermissions.draw || Boolean(bootstrap && !receivedRoomState.current),
+        });
+        resetOutputBuffer();
+        setTerminalEntries(state.terminal);
       }
-      roomBoard.replace({ records: state.boardRecords, previews, readOnly: !nextPermissions.draw });
+      receivedRoomState.current = true;
       setHasRoomState(true);
       setBoardUploadGrant(state.boardUploadToken && state.self
         ? { socketId: state.self.socketId, token: state.boardUploadToken }
         : null);
-      setTerminalEntries(state.terminal);
       setIsRunning(state.isRunning);
       setParticipantCount(state.participantCount);
       setParticipants(state.participants ?? []);
@@ -276,7 +302,14 @@ export default function App() {
 
     client.on('terminal-output', (payload: TerminalOutputPayload) => {
       if (payload.roomId !== roomId) return;
-      setTerminalEntries((prev) => [...prev, payload.entry].slice(-activeLimits.current.terminalEntries));
+      outputBuffer.push(payload.entry);
+      if (terminalFrame !== undefined) return;
+      terminalFrame = window.requestAnimationFrame(() => {
+        const batch = outputBuffer;
+        outputBuffer = [];
+        terminalFrame = undefined;
+        setTerminalEntries((prev) => [...prev, ...batch].slice(-activeLimits.current.terminalEntries));
+      });
     });
 
     client.on('execution-finished', (payload: ExecutionFinishedPayload) => {
@@ -287,19 +320,25 @@ export default function App() {
 
     client.on('clear-terminal', (payload: { roomId?: string }) => {
       if (payload.roomId && payload.roomId !== roomId) return;
+      resetOutputBuffer();
       setTerminalEntries([]);
       setLastExecutionResult(null);
     });
 
     client.connect();
+    if (bootstrap && !preloadedRoomImages.current) {
+      preloadRoomImages(bootstrap.boardRecords, []);
+      preloadedRoomImages.current = true;
+    }
     void loadWhiteboard().catch(() => {});
     void loadCodeEditor().catch(() => {});
     return () => {
       clearJoinFallback();
+      resetOutputBuffer();
       client.disconnect();
       setSocket(null);
     };
-  }, [roomBoard, roomId]);
+  }, [bootstrap, roomBoard, roomId]);
 
   useEffect(() => {
     if (isEditingName) {
@@ -740,7 +779,7 @@ export default function App() {
 
       {/* Workspace */}
       <main className="min-h-0 flex-1 overflow-hidden">
-        {hasRoomState ? (
+        {hasRoomState || bootstrap ? (
           <Suspense fallback={<RoomLoading />}>
             <SplitPane
               direction={stackedWorkspace ? 'vertical' : 'horizontal'}
@@ -758,7 +797,7 @@ export default function App() {
                   limits={limits}
                   roomBoard={roomBoard}
                   uploadToken={boardUploadGrant && boardUploadGrant.socketId === socket?.id ? boardUploadGrant.token : null}
-                  readOnly={!permissions.draw}
+                  readOnly={!hasRoomState || !permissions.draw}
                 />
               }
               second={
@@ -777,8 +816,8 @@ export default function App() {
                       theme={theme}
                       remoteSyncVersion={remoteSyncVersion}
                       isRunning={isRunning}
-                      readOnly={!permissions.editCode}
-                      canRun={permissions.runCode}
+                      readOnly={!hasRoomState || !permissions.editCode}
+                      canRun={hasRoomState && permissions.runCode}
                       maxSelections={limits.editorSelections}
                       remotePeers={remotePeers}
                       onLocalCodeChange={handleLocalCodeChange}
@@ -793,7 +832,7 @@ export default function App() {
                       isRunning={isRunning}
                       lastResult={lastExecutionResult}
                       limits={limits}
-                      canClear={permissions.runCode}
+                      canClear={hasRoomState && permissions.runCode}
                       onClear={handleClearTerminal}
                     />
                   }

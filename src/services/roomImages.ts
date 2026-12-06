@@ -2,9 +2,6 @@ import type { TLImageShape, TLRecord } from '@tldraw/tlschema';
 import { BOARD_ASSET_PREFIX, type BoardImagePreview } from '../../shared/protocol';
 import { getBoardServerUrl } from './socket';
 
-const MAX_IMAGES_TO_PRELOAD = 4;
-const MAX_PRELOAD_BYTES = 5 * 1024 * 1024;
-
 export function preloadRoomImages(records: Record<string, unknown>, previews: readonly BoardImagePreview[]): void {
   const values = Object.values(records) as TLRecord[];
   const pages = values.filter((record) => record.typeName === 'page')
@@ -14,8 +11,6 @@ export function preloadRoomImages(records: Record<string, unknown>, previews: re
   const width = window.innerWidth * (compact ? 1 : 0.5);
   const height = Math.max(0, window.innerHeight - 48) * (compact ? 0.5 : 1);
   const scheduled = new Set(previews.map(({ src }) => src));
-  let remainingBytes = MAX_PRELOAD_BYTES;
-  let count = 0;
 
   // The initial camera starts at the page origin. Warm the images in that viewport while the editor mounts.
   for (const shape of values) {
@@ -26,18 +21,14 @@ export function preloadRoomImages(records: Record<string, unknown>, previews: re
 
     const asset = records[assetId] as TLRecord | undefined;
     if (asset?.typeName !== 'asset' || asset.type !== 'image') continue;
-    const { src, fileSize, isAnimated } = asset.props;
-    if (!src?.startsWith(BOARD_ASSET_PREFIX) || scheduled.has(src) ||
-        (fileSize ?? 0) > remainingBytes) continue;
+    const { src, isAnimated } = asset.props;
+    if (!src?.startsWith(BOARD_ASSET_PREFIX) || scheduled.has(src)) continue;
 
     scheduled.add(src);
-    remainingBytes -= fileSize ?? 0;
-    count += 1;
     const image = new Image();
     image.decoding = 'async';
     image.fetchPriority = 'high';
     if (isAnimated) image.crossOrigin = 'anonymous';
     image.src = new URL(src, getBoardServerUrl()).href;
-    if (count === MAX_IMAGES_TO_PRELOAD) break;
   }
 }
