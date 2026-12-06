@@ -11,12 +11,13 @@ import {
   type RoomTheme,
   type TerminalEntry,
 } from '../shared/protocol.ts';
-import { roomLimits, STANDARD_IDLE_MS, STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
-import type { PremiumRoomStorage } from './premiumRooms.ts';
+import { roomLimits, STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
+import type { RoomStorage } from './roomStorage.ts';
 import type { PythonExecutionHandle } from './pythonRunner.ts';
 
 export const MAX_TERMINAL_ENTRIES = STANDARD_ROOM_LIMITS.terminalEntries;
 export const MAX_BOARD_RECORDS = STANDARD_ROOM_LIMITS.boardRecords;
+const IN_MEMORY_IDLE_MS = 30 * 60 * 1000;
 const MAX_TOTAL_BOARD_BYTES = 160 * 1024 * 1024;
 const BOARD_RECORD_TYPES = createTLSchema().types;
 
@@ -43,12 +44,17 @@ export class RoomStore {
 
   constructor(
     private readonly isPremium: (roomId: string) => boolean = () => false,
-    private readonly storage?: PremiumRoomStorage,
+    private readonly storage?: RoomStorage,
   ) {}
 
   restoreRoom(roomId: string): RoomData | undefined {
     const cached = this.getRoom(roomId);
-    if (cached || !this.isPremium(roomId) || !this.storage) return cached;
+    if (cached && (cached.participants.size || cached.isRunning)) return cached;
+    if (this.storage?.expireRoom(roomId, Date.now())) {
+      if (cached) this.evict(cached);
+      return;
+    }
+    if (cached || !this.storage?.hasSavedRoom(roomId)) return cached;
     const saved = this.storage.load(roomId);
     if (!saved) return;
 
@@ -69,16 +75,24 @@ export class RoomStore {
     return room;
   }
 
-  roomPremiumChanged(roomId: string, premium: boolean): void {
-    if (!this.storage) return;
-    if (!premium) {
-      this.storage.remove(roomId);
-      const room = this.getRoom(roomId);
-      if (room) room.lastActivityAt = Date.now();
-      return;
-    }
+  roomPremiumChanged(roomId: string): void {
     const room = this.getRoom(roomId);
-    if (room) this.storage.queue(room);
+    if (room) this.refreshActivity(room);
+  }
+
+  refreshOccupiedRooms(): void {
+    for (const room of this.rooms.values()) {
+      if (room.participants.size) this.refreshActivity(room);
+    }
+  }
+
+  private refreshActivity(room: RoomData): void {
+    room.lastActivityAt = Date.now();
+    try {
+      this.storage?.refreshActivity(room);
+    } catch (error) {
+      console.error('Could not refresh a saved room:', room.roomId, error);
+    }
   }
 
   persistRoom(roomId: string): void {
@@ -157,7 +171,7 @@ export class RoomStore {
     const existing = room.participants.get(socketId);
     if (existing) {
       this.updateParticipantName(roomId, socketId, preferredName);
-      room.lastActivityAt = Date.now();
+      this.refreshActivity(room);
       return { room, participant: existing };
     }
 
@@ -173,7 +187,7 @@ export class RoomStore {
     };
 
     room.participants.set(socketId, participant);
-    room.lastActivityAt = Date.now();
+    this.refreshActivity(room);
     return { room, participant };
   }
 
@@ -181,7 +195,7 @@ export class RoomStore {
     const room = this.rooms.get(roomId);
     if (!room) return undefined;
     room.participants.delete(socketId);
-    room.lastActivityAt = Date.now();
+    this.refreshActivity(room);
     return room;
   }
 
@@ -363,20 +377,25 @@ export class RoomStore {
   }
 
   pruneIdleRooms(now = Date.now(), underMemoryPressure = false): number {
+    this.storage?.expireRooms(now, (roomId) => {
+      const room = this.getRoom(roomId);
+      return !!room && (room.participants.size > 0 || room.isRunning);
+    });
+
     let pruned = 0;
     for (const [roomId, room] of this.rooms) {
       if (room.participants.size || room.isRunning || this.storage?.isDirty(roomId)) continue;
-      const idleLimit = this.limitsFor(roomId).idleMs;
-      if (idleLimit === null) {
-        if (!this.storage || (!underMemoryPressure && now - room.lastActivityAt <= STANDARD_IDLE_MS)) continue;
-      } else if (room.admissionLocked || now - room.lastActivityAt <= idleLimit) {
-        continue;
-      }
-      this.totalBoardBytes -= room.boardBytes;
-      this.rooms.delete(roomId);
+      const limit = this.storage ? IN_MEMORY_IDLE_MS : this.limitsFor(roomId).idleMs;
+      if (limit === null || (!underMemoryPressure && now - room.lastActivityAt < limit)) continue;
+      this.evict(room);
       pruned++;
     }
     return pruned;
+  }
+
+  private evict(room: RoomData): void {
+    this.totalBoardBytes -= room.boardBytes;
+    this.rooms.delete(room.roomId);
   }
 }
 

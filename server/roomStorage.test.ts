@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { AssetRecordType, PageRecordType, type TLImageAsset, type TLPage } from '@tldraw/tlschema';
 import { io, type Socket } from 'socket.io-client';
 import { createBackendServer } from './index.ts';
-import { PremiumRoomStorage } from './premiumRooms.ts';
+import { RoomStorage } from './roomStorage.ts';
+import { roomLimits, STANDARD_IDLE_MS } from '../shared/roomLimits.ts';
 import { RoomStore } from './roomStore.ts';
 import { DEFAULT_PYTHON_CODE, type RoomStatePayload } from '../shared/protocol.ts';
 
@@ -26,7 +27,7 @@ function next<T>(socket: Socket, event: string): Promise<T> {
   });
 }
 
-test('premium rooms survive reboot with their board, code, images and restrictions', async (t) => {
+test('ordinary and premium rooms restore board content and media until their retention expires', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'doska-permanent-test-'));
   const key = randomBytes(32).toString('base64url');
   const config = {
@@ -105,14 +106,20 @@ test('premium rooms survive reboot with their board, code, images and restrictio
   await joinRoom(writer, roomId);
   await joinRoom(reader, roomId);
 
-  const token = await writer.timeout(3000).emitWithAck('board-upload-token');
-  assert.equal(typeof token, 'string');
-  const bytes = Buffer.from('test image');
-  const upload = await fetch(before.base + '/api/board-assets/' + roomId, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/png' }, body: bytes,
-  });
-  assert.equal(upload.status, 201);
-  const { src } = await upload.json() as { src: string };
+  async function uploadImage(room: string, content: Buffer): Promise<string> {
+    const token = await writer.timeout(3000).emitWithAck('board-upload-token');
+    assert.equal(typeof token, 'string');
+    const upload = await fetch(before.base + '/api/board-assets/' + room, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/png' },
+      body: Uint8Array.from(content),
+    });
+    assert.equal(upload.status, 201);
+    return ((await upload.json()) as { src: string }).src;
+  }
+
+  const bytes = Buffer.from('premium image');
+  const src = await uploadImage(roomId, bytes);
   const page = PageRecordType.create({ id: PageRecordType.createId('lesson'), index: 'a1' as TLPage['index'], name: 'Lesson' });
   const image = AssetRecordType.create({
     type: 'image',
@@ -130,11 +137,23 @@ test('premium rooms survive reboot with their board, code, images and restrictio
   await codeUpdate;
   await joinRoom(writer, standardId);
   await joinRoom(reader, standardId);
-  const ephemeralUpdate = next(reader, 'code-change');
+  const standardBytes = Buffer.from('ordinary image');
+  const standardSrc = await uploadImage(standardId, standardBytes);
+  const standardImage = AssetRecordType.create({
+    type: 'image',
+    props: { ...image.props, src: standardSrc },
+  }) as TLImageAsset;
+  const standardBoardUpdate = next(reader, 'board-change');
+  writer.emit('board-change', { changes: { added: { [standardImage.id]: standardImage, [image.id]: image } } });
+  await standardBoardUpdate;
+  const standardCodeUpdate = next(reader, 'code-change');
   writer.emit('code-change', { code: 'print("ordinary")' });
-  await ephemeralUpdate;
+  await standardCodeUpdate;
   await stop();
 
+  const ordinarySnapshot = join(config.PREMIUM_ROOMS_DIR, standardId + '.json');
+  const sixDaysAgo = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000);
+  await utimes(ordinarySnapshot, sixDaysAgo, sixDaysAgo);
   const after = await start();
   const returning = await after.connect();
   const state = await joinRoom(returning, roomId);
@@ -144,30 +163,46 @@ test('premium rooms survive reboot with their board, code, images and restrictio
   const restoredImage = await fetch(after.base + src);
   assert.equal(restoredImage.status, 200);
   assert.deepEqual(Buffer.from(await restoredImage.arrayBuffer()), bytes);
-  assert.equal((await joinRoom(returning, standardId)).code, DEFAULT_PYTHON_CODE);
+  const restoredStandardRoom = await joinRoom(returning, standardId);
+  assert.equal(restoredStandardRoom.premium, false);
+  assert.equal(restoredStandardRoom.code, 'print("ordinary")');
+  assert.deepEqual(restoredStandardRoom.boardRecords, { [image.id]: image, [standardImage.id]: standardImage });
+  const restoredStandardImage = await fetch(after.base + standardSrc);
+  assert.equal(restoredStandardImage.status, 200);
+  assert.deepEqual(Buffer.from(await restoredStandardImage.arrayBuffer()), standardBytes);
 
   const admin = await after.authenticate();
   assert.equal((await admin(roomId, { admissionLocked: true })).status, 204);
   await stop();
+  const olderThanOneWeek = new Date(Date.now() - STANDARD_IDLE_MS - 60_000);
+  await utimes(ordinarySnapshot, olderThanOneWeek, olderThanOneWeek);
   const third = await start();
   const locked = await third.connect();
   const denied = next<{ message: string }>(locked, 'room-error');
   locked.emit('join-room', roomId);
   assert.match((await denied).message, /закрыл вход/);
+  const expiredRoom = await joinRoom(locked, standardId);
+  assert.equal(expiredRoom.code, DEFAULT_PYTHON_CODE);
+  assert.deepEqual(expiredRoom.boardRecords, {});
+  assert.equal((await fetch(third.base + standardSrc)).status, 404);
+  assert.equal((await fetch(third.base + src, { method: 'HEAD' })).status, 200);
 });
 
 test('idle premium rooms can leave memory and restore their last saved content years later', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'doska-permanent-idle-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const isPremium = (id: string) => id === 'premium_lesson';
-  const storage = new PremiumRoomStorage(directory, isPremium, () => {}, () => {});
+  const storage = new RoomStorage(directory, (id) => roomLimits(isPremium(id)).idleMs, () => {}, () => {});
   const store = new RoomStore(isPremium, storage);
   store.updateCode('premium_lesson', 'print("keep")');
   store.updateCode('standard_lesson', 'print("expire")');
   await storage.flush();
 
   const twentyYears = 20 * 365 * 24 * 60 * 60 * 1000;
-  assert.equal(store.pruneIdleRooms(Date.now() + twentyYears), 2);
+  const now = Date.now();
+  assert.equal(store.pruneIdleRooms(now + STANDARD_IDLE_MS - 60_000), 2);
+  assert.equal(store.restoreRoom('standard_lesson')?.code, 'print("expire")');
+  store.pruneIdleRooms(now + twentyYears);
   assert.equal(store.getRoom('premium_lesson'), undefined);
   assert.equal(store.restoreRoom('premium_lesson')?.code, 'print("keep")');
   assert.equal(store.restoreRoom('standard_lesson'), undefined);

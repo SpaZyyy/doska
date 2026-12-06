@@ -44,7 +44,7 @@ export class BoardAssets {
 
   constructor(
     private readonly limitsFor: (roomId: string) => Readonly<RoomLimits> = () => STANDARD_ROOM_LIMITS,
-    private readonly archive?: { directory: string; isPremium: (roomId: string) => boolean },
+    private readonly archive?: { directory: string; hasSavedRoom: (roomId: string) => boolean },
   ) {
     this.loadArchivedFiles();
   }
@@ -106,6 +106,8 @@ export class BoardAssets {
       remaining.delete(roomId);
       this.writeArchiveMetadata(id, file, remaining);
       file.archivedRooms = remaining;
+      file.rooms.delete(roomId);
+      if (file.rooms.size === 0) this.removeFile(id, file);
     }
   }
 
@@ -114,23 +116,26 @@ export class BoardAssets {
       for (const roomId of file.rooms) {
         if (!file.archivedRooms.has(roomId) && !roomExists(roomId)) file.rooms.delete(roomId);
       }
-      if (file.rooms.size > 0) continue;
-      try {
-        rmSync(file.path, { force: true });
-        if (this.directory) rmSync(join(this.directory, id), { force: true });
-        if (this.archive) rmSync(join(this.archive.directory, id + '.json'), { force: true });
-      } catch (error) {
-        console.error('Could not remove expired board asset:', error);
-        continue;
-      }
-      this.totalBytes -= file.size;
-      this.files.delete(id);
+      if (file.rooms.size === 0) this.removeFile(id, file);
     }
+  }
+
+  private removeFile(id: string, file: BoardAsset): void {
+    try {
+      rmSync(file.path, { force: true });
+      if (this.directory) rmSync(join(this.directory, id), { force: true });
+      if (this.archive) rmSync(join(this.archive.directory, id + '.json'), { force: true });
+    } catch (error) {
+      console.error('Could not remove expired board asset:', error);
+      return;
+    }
+    this.totalBytes -= file.size;
+    this.files.delete(id);
   }
 
   private loadArchivedFiles(): void {
     if (!this.archive) return;
-    const { directory, isPremium } = this.archive;
+    const { directory, hasSavedRoom } = this.archive;
     let entries: string[];
     try {
       entries = readdirSync(directory);
@@ -148,7 +153,7 @@ export class BoardAssets {
         };
         if (!MEDIA_TYPES.has(mediaType) || !/^[a-f0-9]{64}$/.test(hash) ||
             !Array.isArray(rooms) || !rooms.every(isValidRoomId)) throw new Error('Invalid board asset metadata');
-        const archivedRooms = new Set(rooms.filter(isPremium));
+        const archivedRooms = new Set(rooms.filter(hasSavedRoom));
         const path = join(directory, id);
         const size = statSync(path).size;
         this.files.set(id, { size, mediaType, hash, path, archivedRooms, rooms: new Set(archivedRooms) });

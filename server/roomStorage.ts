@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { open, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { isValidRoomId } from '../shared/protocol.ts';
 import type { RoomData } from './roomStore.ts';
 
 type SavedRoom = Pick<RoomData,
   'admissionLocked' | 'theme' | 'code' | 'boardRecords' | 'terminal' | 'lastExitCode' | 'lastActivityAt'>;
 
-export function premiumStorageDirectory(): string {
+export function roomStorageDirectory(): string {
   const configured = process.env.PREMIUM_ROOMS_DIR?.trim();
   if (configured) return resolve(configured);
   const moderationFile = process.env.MODERATION_STATE_FILE?.trim();
@@ -16,7 +17,8 @@ export function premiumStorageDirectory(): string {
     : resolve('data', 'premium-rooms');
 }
 
-export class PremiumRoomStorage {
+export class RoomStorage {
+  private readonly savedActivity = new Map<string, number>();
   private readonly pending = new Map<string, RoomData>();
   private readonly writing = new Set<string>();
   private timer: NodeJS.Timeout | undefined;
@@ -24,7 +26,7 @@ export class PremiumRoomStorage {
 
   constructor(
     private readonly directory: string,
-    private readonly isPremium: (roomId: string) => boolean,
+    private readonly idleLimit: (roomId: string) => number | null,
     private readonly saveAssets: (room: RoomData) => void,
     private readonly removeAssets: (roomId: string) => void,
   ) {
@@ -32,7 +34,10 @@ export class PremiumRoomStorage {
       for (const name of readdirSync(directory)) {
         if (/^[A-Za-z0-9_-]{4,32}\.json\.[a-f0-9]{12}\.tmp$/.test(name)) {
           rmSync(join(directory, name), { force: true });
+          continue;
         }
+        const roomId = name.endsWith('.json') ? name.slice(0, -5) : '';
+        if (isValidRoomId(roomId)) this.savedActivity.set(roomId, statSync(this.filename(roomId)).mtimeMs);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -42,7 +47,8 @@ export class PremiumRoomStorage {
   load(roomId: string): SavedRoom | undefined {
     try {
       const { version, ...room } = JSON.parse(readFileSync(this.filename(roomId), 'utf8')) as SavedRoom & { version: number };
-      if (version !== 1) throw new Error('Unsupported premium room format');
+      if (version !== 1) throw new Error('Unsupported saved room format');
+      room.lastActivityAt = this.savedActivity.get(roomId) ?? room.lastActivityAt;
       return room;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
@@ -51,7 +57,6 @@ export class PremiumRoomStorage {
   }
 
   queue(room: RoomData): void {
-    if (!this.isPremium(room.roomId)) return;
     this.pending.set(room.roomId, room);
     this.schedule();
   }
@@ -60,10 +65,36 @@ export class PremiumRoomStorage {
     return this.pending.has(roomId) || this.writing.has(roomId);
   }
 
-  remove(roomId: string): void {
+  hasSavedRoom(roomId: string): boolean {
+    return this.savedActivity.has(roomId);
+  }
+
+  refreshActivity(room: RoomData): void {
+    if (this.isDirty(room.roomId)) {
+      this.queue(room);
+      return;
+    }
+    if (!this.hasSavedRoom(room.roomId)) return;
+    const timestamp = new Date(room.lastActivityAt);
+    utimesSync(this.filename(room.roomId), timestamp, timestamp);
+    this.savedActivity.set(room.roomId, room.lastActivityAt);
+  }
+
+  expireRoom(roomId: string, now: number): boolean {
+    const savedAt = this.savedActivity.get(roomId);
+    const limit = this.idleLimit(roomId);
+    if (savedAt === undefined || limit === null || now - savedAt < limit || this.isDirty(roomId)) return false;
+
     rmSync(this.filename(roomId), { force: true });
-    this.pending.delete(roomId);
+    this.savedActivity.delete(roomId);
     this.removeAssets(roomId);
+    return true;
+  }
+
+  expireRooms(now: number, isOccupied: (roomId: string) => boolean): void {
+    for (const roomId of this.savedActivity.keys()) {
+      if (!isOccupied(roomId)) this.expireRoom(roomId, now);
+    }
   }
 
   async flush(): Promise<void> {
@@ -95,10 +126,10 @@ export class PremiumRoomStorage {
       this.pending.delete(roomId);
       this.writing.add(roomId);
       try {
-        if (this.isPremium(roomId)) await this.writeRoom(room);
+        await this.writeRoom(room);
       } catch (error) {
-        console.error('Could not save premium room:', roomId, error);
-        if (this.isPremium(roomId)) this.pending.set(roomId, room);
+        console.error('Could not save room:', roomId, error);
+        this.pending.set(roomId, room);
       } finally {
         this.writing.delete(roomId);
       }
@@ -121,18 +152,19 @@ export class PremiumRoomStorage {
     try {
       try {
         await handle.writeFile(data, 'utf8');
+        const timestamp = new Date(lastActivityAt);
+        await handle.utimes(timestamp, timestamp);
         await handle.sync();
       } finally {
         await handle.close();
       }
-      if (this.isPremium(roomId)) {
-        renameSync(temporary, filename);
-        const directory = openSync(this.directory, 'r');
-        try {
-          fsyncSync(directory);
-        } finally {
-          closeSync(directory);
-        }
+      renameSync(temporary, filename);
+      this.savedActivity.set(roomId, lastActivityAt);
+      const directory = openSync(this.directory, 'r');
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
       }
     } finally {
       await rm(temporary, { force: true });

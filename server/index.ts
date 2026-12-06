@@ -7,7 +7,7 @@ import { createAdminRouter } from './admin.ts';
 import { ModerationStore } from './moderation.ts';
 import { roomLimits } from '../shared/roomLimits.ts';
 import { BoardAssets } from './boardAssets.ts';
-import { premiumStorageDirectory, PremiumRoomStorage } from './premiumRooms.ts';
+import { roomStorageDirectory, RoomStorage } from './roomStorage.ts';
 import { RoomStore } from './roomStore.ts';
 
 export interface BackendServerContext {
@@ -28,17 +28,18 @@ export function createBackendServer(): BackendServerContext {
 
   const moderation = new ModerationStore();
   const isPremium = (roomId: string) => moderation.isPremiumRoom(roomId);
-  const directory = premiumStorageDirectory();
-  const boardAssets = new BoardAssets((roomId) => roomLimits(isPremium(roomId)), {
-    directory: join(directory, 'media'),
-    isPremium,
-  });
-  const storage = new PremiumRoomStorage(directory, isPremium, (room) => {
+  const directory = roomStorageDirectory();
+  const limitsFor = (roomId: string) => roomLimits(isPremium(roomId));
+  const storage = new RoomStorage(directory, (roomId) => limitsFor(roomId).idleMs, (room) => {
     const media = Object.values(room.boardRecords).flatMap((record) =>
       record.typeName === 'asset' && (record.type === 'image' || record.type === 'video') ? [record.props.src] : [],
     );
     boardAssets.archiveRoomAssets(room.roomId, media);
   }, (roomId) => boardAssets.removeRoomArchive(roomId));
+  const boardAssets = new BoardAssets(limitsFor, {
+    directory: join(directory, 'media'),
+    hasSavedRoom: (roomId) => storage.hasSavedRoom(roomId),
+  });
   const store = new RoomStore(isPremium, storage);
   const disposeBoardAssets = () => boardAssets.dispose();
   const { io, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation, boardAssets, store);

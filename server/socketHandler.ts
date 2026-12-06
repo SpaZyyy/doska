@@ -52,9 +52,18 @@ export function attachSocketServer(
 
   let activeRuns = 0;
 
-  const cleanupInterval = setInterval(() => {
+  const cleanIdleRooms = () => {
+    store.refreshOccupiedRooms();
     store.pruneIdleRooms();
     boardAssets.prune((roomId) => Boolean(store.getRoom(roomId)));
+  };
+  cleanIdleRooms();
+  const cleanupInterval = setInterval(() => {
+    try {
+      cleanIdleRooms();
+    } catch (error) {
+      console.error('Could not clean up expired rooms:', error);
+    }
   }, 30 * 60 * 1000);
   cleanupInterval.unref();
   httpServer.once('close', () => clearInterval(cleanupInterval));
@@ -475,7 +484,7 @@ export function attachSocketServer(
       }
     },
     roomPremiumChanged(roomId, premium) {
-      store.roomPremiumChanged(roomId, premium);
+      store.roomPremiumChanged(roomId);
       io.to(roomId).emit('room-premium', { roomId, premium });
     },
     participantBanned(userId) {

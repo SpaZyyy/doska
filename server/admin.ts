@@ -207,7 +207,7 @@ export function createAdminRouter(
       res.status(400).json({ message: 'Укажите корректный идентификатор комнаты и режим.' });
       return;
     }
-    if (!premium && moderation.isPremiumRoom(roomId)) store.restoreRoom(roomId);
+    if (premium !== moderation.isPremiumRoom(roomId)) store.restoreRoom(roomId);
     moderation.setPremiumRoom(roomId, premium);
     notifications.roomPremiumChanged(roomId, premium);
     res.sendStatus(204);

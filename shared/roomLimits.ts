@@ -20,7 +20,7 @@ export interface RoomLimits {
   idleMs: number | null;
 }
 
-export const STANDARD_IDLE_MS = 6 * hour;
+export const STANDARD_IDLE_MS = 7 * 24 * hour;
 
 export const STANDARD_ROOM_LIMITS: Readonly<RoomLimits> = {
   imageBytes: 10 * MiB,
