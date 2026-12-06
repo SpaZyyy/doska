@@ -327,7 +327,7 @@ export function attachSocketServer(
     socket.on('code-change', (payload: unknown) => {
       if (!currentRoomId || !allowed(currentRoomId, 'editCode') || !payload || typeof payload !== 'object') return;
       const { code } = payload as { code?: unknown };
-      if (typeof code !== 'string') return;
+      if (typeof code !== 'string' || code === store.getRoom(currentRoomId)?.code) return;
       if (Buffer.byteLength(code, 'utf8') > store.limitsFor(currentRoomId).codeBytes) return;
 
       store.updateCode(currentRoomId, code);

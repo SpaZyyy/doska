@@ -37,10 +37,10 @@ const loadCodeEditor = () => import('./components/CodeEditor');
 const Whiteboard = lazy(() => loadWhiteboard().then(({ Whiteboard }) => ({ default: Whiteboard })));
 const CodeEditor = lazy(() => loadCodeEditor().then(({ CodeEditor }) => ({ default: CodeEditor })));
 
-function RoomLoading() {
+function PanelLoading({ children }: { children: React.ReactNode }) {
   return (
     <p role="status" className="grid h-full place-items-center text-sm text-slate-500 dark:text-slate-400">
-      Открываю комнату…
+      {children}
     </p>
   );
 }
@@ -288,7 +288,7 @@ export default function App() {
 
     client.on('code-change', (payload: { roomId?: string; code?: string }) => {
       if (payload.roomId && payload.roomId !== roomId) return;
-      if (typeof payload.code !== 'string') return;
+      if (typeof payload.code !== 'string' || payload.code === codeRef.current) return;
       codeRef.current = payload.code;
       setCode(payload.code);
       setRemoteSyncVersion((v) => v + 1);
@@ -412,7 +412,7 @@ export default function App() {
 
   const handleLocalCodeChange = useCallback(
     (nextCode: string) => {
-      if (!permissions.editCode) return;
+      if (!permissions.editCode || nextCode === codeRef.current) return;
       codeRef.current = nextCode;
       setCode(nextCode);
       socket?.emit('code-change', { roomId, code: nextCode });
@@ -780,16 +780,16 @@ export default function App() {
       {/* Workspace */}
       <main className="min-h-0 flex-1 overflow-hidden">
         {hasRoomState || bootstrap ? (
-          <Suspense fallback={<RoomLoading />}>
-            <SplitPane
-              direction={stackedWorkspace ? 'vertical' : 'horizontal'}
-              sizePercent={workspaceSplit}
-              onChangeSize={setWorkspaceSplit}
-              resetPercent={50}
-              minPercent={22}
-              maxPercent={78}
-              dividerLabel={stackedWorkspace ? 'Изменить высоту доски и редактора' : 'Изменить ширину доски и редактора'}
-              first={
+          <SplitPane
+            direction={stackedWorkspace ? 'vertical' : 'horizontal'}
+            sizePercent={workspaceSplit}
+            onChangeSize={setWorkspaceSplit}
+            resetPercent={50}
+            minPercent={22}
+            maxPercent={78}
+            dividerLabel={stackedWorkspace ? 'Изменить высоту доски и редактора' : 'Изменить ширину доски и редактора'}
+            first={
+              <Suspense fallback={<PanelLoading>Открываю доску…</PanelLoading>}>
                 <Whiteboard
                   socket={socket}
                   roomId={roomId}
@@ -799,16 +799,18 @@ export default function App() {
                   uploadToken={boardUploadGrant && boardUploadGrant.socketId === socket?.id ? boardUploadGrant.token : null}
                   readOnly={!hasRoomState || !permissions.draw}
                 />
-              }
-              second={
-                <SplitPane
-                  direction="vertical"
-                  sizePercent={verticalSplit}
-                  onChangeSize={setVerticalSplit}
-                  minPercent={30}
-                  maxPercent={82}
-                  dividerLabel="Изменить высоту редактора и терминала"
-                  first={
+              </Suspense>
+            }
+            second={
+              <SplitPane
+                direction="vertical"
+                sizePercent={verticalSplit}
+                onChangeSize={setVerticalSplit}
+                minPercent={30}
+                maxPercent={82}
+                dividerLabel="Изменить высоту редактора и терминала"
+                first={
+                  <Suspense fallback={<PanelLoading>Загружаю редактор Python…</PanelLoading>}>
                     <CodeEditor
                       socket={socket}
                       code={code}
@@ -825,22 +827,22 @@ export default function App() {
                       onRunCode={handleRunCode}
                       onStopCode={handleStopCode}
                     />
-                  }
-                  second={
-                    <Terminal
-                      entries={terminalEntries}
-                      isRunning={isRunning}
-                      lastResult={lastExecutionResult}
-                      limits={limits}
-                      canClear={hasRoomState && permissions.runCode}
-                      onClear={handleClearTerminal}
-                    />
-                  }
-                />
-              }
-            />
-          </Suspense>
-        ) : <RoomLoading />}
+                  </Suspense>
+                }
+                second={
+                  <Terminal
+                    entries={terminalEntries}
+                    isRunning={isRunning}
+                    lastResult={lastExecutionResult}
+                    limits={limits}
+                    canClear={hasRoomState && permissions.runCode}
+                    onClear={handleClearTerminal}
+                  />
+                }
+              />
+            }
+          />
+        ) : <PanelLoading>Открываю комнату…</PanelLoading>}
       </main>
     </div>
   );

@@ -32,6 +32,8 @@ interface WhiteboardProps {
   limits: Readonly<RoomLimits>;
 }
 
+const boardOptions = { maxFontsToLoadBeforeRender: 0 };
+
 const boardShortcuts: TLUiOverrides = {
   actions(_editor, actions) {
     return { ...actions, redo: { ...actions.redo, kbd: '$!z,ctrl+y' } };
@@ -473,18 +475,25 @@ export function Whiteboard({
       }}
       onFocusCapture={(event) => focusBoard(event.target)}
       onPasteCapture={handleImagePaste}
-      style={{ visibility: mountedEditor ? 'visible' : 'hidden' }}
       className="whiteboard-host h-full w-full bg-[#F9FAFB] dark:bg-[#101216]"
     >
-      <Tldraw
-        assets={assets}
-        maxAssetSize={PREMIUM_ROOM_LIMITS.imageBytes}
-        maxImageDimension={Number.POSITIVE_INFINITY}
-        onMount={handleMount}
-        overrides={boardShortcuts}
-        autoFocus={false}
-        licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY}
-      />
+      {!mountedEditor && (
+        <p role="status" className="absolute inset-0 grid place-items-center text-sm text-slate-500 dark:text-slate-400">
+          Открываю доску…
+        </p>
+      )}
+      <div className="h-full w-full" style={{ visibility: mountedEditor ? 'visible' : 'hidden' }}>
+        <Tldraw
+          assets={assets}
+          options={boardOptions}
+          maxAssetSize={PREMIUM_ROOM_LIMITS.imageBytes}
+          maxImageDimension={Number.POSITIVE_INFINITY}
+          onMount={handleMount}
+          overrides={boardShortcuts}
+          autoFocus={false}
+          licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY}
+        />
+      </div>
 
       {(uploadCount > 0 || uploadError) && (
         <div className="absolute left-1/2 top-14 z-40 flex max-w-[90%] -translate-x-1/2 items-center gap-2 rounded-lg border border-slate-400/40 bg-white px-3 py-2 text-sm text-slate-800 shadow-md dark:bg-slate-900 dark:text-slate-100">

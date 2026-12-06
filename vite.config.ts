@@ -54,6 +54,7 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: { manifest: true },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

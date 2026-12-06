@@ -284,10 +284,10 @@ export function CodeEditor({
     editor.onDidBlurEditorText(() => onLocalCursorChangeRef.current(null));
   };
 
-  const handleChange = (value: string | undefined) => {
+  const handleChange = useCallback((value: string | undefined) => {
     if (isRemoteUpdateRef.current || readOnly) return;
     onLocalCodeChange(value ?? '');
-  };
+  }, [onLocalCodeChange, readOnly]);
 
   const handleExportCode = () => {
     const currentText = editorRef.current ? editorRef.current.getValue() : code;

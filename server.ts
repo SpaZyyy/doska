@@ -13,6 +13,35 @@ const __dirname = path.dirname(__filename);
 const gzipPage = promisify(gzip);
 const HASHED_ASSET = /^[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(?:js|css|woff2?|ttf)$/;
 
+interface BuildAsset {
+  file: string;
+  isEntry?: boolean;
+  imports?: string[];
+  css?: string[];
+}
+
+function boardPreloads(distDir: string): string {
+  const manifestPath = path.join(distDir, '.vite', 'manifest.json');
+  if (!existsSync(manifestPath)) return '';
+
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, BuildAsset>;
+  const tags = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (entry: string) => {
+    const asset = manifest[entry];
+    if (!asset || asset.isEntry || visited.has(entry)) return;
+    visited.add(entry);
+
+    tags.add(`<link rel="modulepreload" href="/${asset.file}" crossorigin fetchpriority="high">`);
+    for (const css of asset.css ?? []) {
+      tags.add(`<link rel="preload" as="style" href="/${css}" crossorigin fetchpriority="high">`);
+    }
+    for (const dependency of asset.imports ?? []) visit(dependency);
+  };
+  visit('src/components/Whiteboard.tsx');
+  return Array.from(tags).join('\n');
+}
+
 async function startServer() {
   const PORT = Number(process.env.PORT ?? 3000);
   const isProd = process.env.NODE_ENV === 'production';
@@ -62,12 +91,14 @@ async function startServer() {
       res.sendFile(compressed, { maxAge: '1y', immutable: true });
     });
     const indexPath = path.join(distDir, 'index.html');
-    const pageTemplate = readFileSync(indexPath, 'utf8');
+    const pageTemplate = readFileSync(indexPath, 'utf8').replace('</head>', () =>
+      `${boardPreloads(distDir)}\n</head>`,
+    );
     app.get('/', async (req, res, next) => {
       res.vary('Cookie').vary('Accept-Encoding').set('Cache-Control', 'private, no-store');
       const room = readRoomBootstrap(req.query.room, req.headers.cookie);
       if (!room) {
-        res.sendFile(indexPath);
+        res.type('html').send(pageTemplate);
         return;
       }
 
