@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import {
+  closeSync, constants, copyFileSync, fsyncSync, linkSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
 import { open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -28,6 +31,8 @@ interface BoardAsset {
   mediaType: string;
   hash: string;
   rooms: Set<string>;
+  archivedRooms: Set<string>;
+  path: string;
 }
 
 export class BoardAssets {
@@ -39,7 +44,10 @@ export class BoardAssets {
 
   constructor(
     private readonly limitsFor: (roomId: string) => Readonly<RoomLimits> = () => STANDARD_ROOM_LIMITS,
-  ) {}
+    private readonly archive?: { directory: string; isPremium: (roomId: string) => boolean },
+  ) {
+    this.loadArchivedFiles();
+  }
 
   allowUploads(canUpload: (roomId: string) => boolean): string {
     const token = randomBytes(32).toString('base64url');
@@ -56,23 +64,131 @@ export class BoardAssets {
     this.files.get(src.slice(BOARD_ASSET_PREFIX.length))?.rooms.add(roomId);
   }
 
+  archiveRoomAssets(roomId: string, sources: Iterable<string | null>): void {
+    if (!this.archive) return;
+    for (const src of sources) {
+      if (!src?.startsWith(BOARD_ASSET_PREFIX)) continue;
+      const id = src.slice(BOARD_ASSET_PREFIX.length);
+      const file = this.files.get(id);
+      if (!file || file.archivedRooms.has(roomId)) continue;
+
+      const archivedPath = join(this.archive.directory, id);
+      mkdirSync(this.archive.directory, { recursive: true, mode: 0o700 });
+      if (file.path !== archivedPath) {
+        try {
+          linkSync(file.path, archivedPath);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EXDEV') copyFileSync(file.path, archivedPath, constants.COPYFILE_EXCL);
+          else if (code !== 'EEXIST') throw error;
+        }
+        const fd = openSync(archivedPath, 'r');
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      }
+
+      const archivedRooms = new Set(file.archivedRooms).add(roomId);
+      this.writeArchiveMetadata(id, file, archivedRooms);
+      file.archivedRooms = archivedRooms;
+      file.path = archivedPath;
+      file.rooms.add(roomId);
+    }
+  }
+
+  removeRoomArchive(roomId: string): void {
+    if (!this.archive) return;
+    for (const [id, file] of this.files) {
+      if (!file.archivedRooms.has(roomId)) continue;
+      const remaining = new Set(file.archivedRooms);
+      remaining.delete(roomId);
+      this.writeArchiveMetadata(id, file, remaining);
+      file.archivedRooms = remaining;
+    }
+  }
+
   prune(roomExists: (roomId: string) => boolean): void {
-    if (!this.directory) return;
     for (const [id, file] of this.files) {
       for (const roomId of file.rooms) {
-        if (!roomExists(roomId)) file.rooms.delete(roomId);
+        if (!file.archivedRooms.has(roomId) && !roomExists(roomId)) file.rooms.delete(roomId);
       }
       if (file.rooms.size > 0) continue;
       try {
-        unlinkSync(join(this.directory, id));
+        rmSync(file.path, { force: true });
+        if (this.directory) rmSync(join(this.directory, id), { force: true });
+        if (this.archive) rmSync(join(this.archive.directory, id + '.json'), { force: true });
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          console.error('Could not remove expired board asset:', error);
-          continue;
-        }
+        console.error('Could not remove expired board asset:', error);
+        continue;
       }
       this.totalBytes -= file.size;
       this.files.delete(id);
+    }
+  }
+
+  private loadArchivedFiles(): void {
+    if (!this.archive) return;
+    const { directory, isPremium } = this.archive;
+    let entries: string[];
+    try {
+      entries = readdirSync(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const match = /^([a-f0-9]{32})\.json$/.exec(entry);
+      if (!match) continue;
+      const id = match[1];
+      try {
+        const { mediaType, hash, rooms } = JSON.parse(readFileSync(join(directory, entry), 'utf8')) as {
+          mediaType: string; hash: string; rooms: string[];
+        };
+        if (!MEDIA_TYPES.has(mediaType) || !/^[a-f0-9]{64}$/.test(hash) ||
+            !Array.isArray(rooms) || !rooms.every(isValidRoomId)) throw new Error('Invalid board asset metadata');
+        const archivedRooms = new Set(rooms.filter(isPremium));
+        const path = join(directory, id);
+        const size = statSync(path).size;
+        this.files.set(id, { size, mediaType, hash, path, archivedRooms, rooms: new Set(archivedRooms) });
+        this.totalBytes += size;
+      } catch (error) {
+        console.error('Could not load a saved board asset:', id, error);
+      }
+    }
+    this.prune(() => false);
+    // Remove files left by a process that stopped before committing archive metadata.
+    const directoryEntries = new Set(entries);
+    for (const entry of entries) {
+      if ((MEDIA_ID.test(entry) && !this.files.has(entry) && !directoryEntries.has(entry + '.json')) ||
+          /^[a-f0-9]{32}\.[a-f0-9]{12}\.tmp$/.test(entry)) {
+        rmSync(join(directory, entry), { force: true });
+      }
+    }
+  }
+
+  private writeArchiveMetadata(id: string, file: BoardAsset, rooms: Set<string>): void {
+    if (!this.archive) return;
+    const filename = join(this.archive.directory, id + '.json');
+    const temporary = join(this.archive.directory, id + '.' + randomBytes(6).toString('hex') + '.tmp');
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      try {
+        writeFileSync(fd, JSON.stringify({ mediaType: file.mediaType, hash: file.hash, rooms: Array.from(rooms) }));
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temporary, filename);
+      const directory = openSync(this.archive.directory, 'r');
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
+      }
+    } finally {
+      rmSync(temporary, { force: true });
     }
   }
 
@@ -153,7 +269,7 @@ export class BoardAssets {
           return;
         }
 
-        const stored = this.addFile(id, roomId, mediaType, size, hash.digest('hex'));
+        const stored = this.addFile(id, roomId, mediaType, size, hash.digest('hex'), destination);
         if (!stored) {
           res.status(413).json({ message: 'Достигнут лимит файлов на доске.' });
           return;
@@ -177,7 +293,7 @@ export class BoardAssets {
     router.get('/:id', (req, res, next) => {
       const id = req.params.id;
       const file = MEDIA_ID.test(id) ? this.files.get(id) : undefined;
-      if (!file || !this.directory) {
+      if (!file) {
         res.set('Cache-Control', 'no-store').sendStatus(404);
         return;
       }
@@ -187,7 +303,7 @@ export class BoardAssets {
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
         'Cache-Control': 'private, max-age=3600',
-      }).sendFile(join(this.directory, id), (error) => {
+      }).sendFile(file.path, (error) => {
         if (error && (error as NodeJS.ErrnoException).code !== 'ECONNABORTED') next(error);
       });
     });
@@ -195,7 +311,7 @@ export class BoardAssets {
     return router;
   }
 
-  private addFile(id: string, roomId: string, mediaType: string, size: number, hash: string): string | null {
+  private addFile(id: string, roomId: string, mediaType: string, size: number, hash: string, path: string): string | null {
     let roomBytes = 0;
     for (const [existingId, file] of this.files) {
       if (!file.rooms.has(roomId)) continue;
@@ -206,7 +322,7 @@ export class BoardAssets {
     if (this.files.size >= MAX_FILES || roomBytes + size > this.limitsFor(roomId).roomImageBytes ||
         this.totalBytes + size > MAX_TOTAL_BYTES) return null;
 
-    this.files.set(id, { size, mediaType, hash, rooms: new Set([roomId]) });
+    this.files.set(id, { size, mediaType, hash, path, rooms: new Set([roomId]), archivedRooms: new Set() });
     this.totalBytes += size;
     return id;
   }

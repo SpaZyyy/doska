@@ -11,7 +11,8 @@ import {
   type RoomTheme,
   type TerminalEntry,
 } from '../shared/protocol.ts';
-import { roomLimits, STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
+import { roomLimits, STANDARD_IDLE_MS, STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
+import type { PremiumRoomStorage } from './premiumRooms.ts';
 import type { PythonExecutionHandle } from './pythonRunner.ts';
 
 export const MAX_TERMINAL_ENTRIES = STANDARD_ROOM_LIMITS.terminalEntries;
@@ -40,7 +41,56 @@ export class RoomStore {
   private readonly rooms = new Map<string, RoomData>();
   private totalBoardBytes = 0;
 
-  constructor(private readonly isPremium: (roomId: string) => boolean = () => false) {}
+  constructor(
+    private readonly isPremium: (roomId: string) => boolean = () => false,
+    private readonly storage?: PremiumRoomStorage,
+  ) {}
+
+  restoreRoom(roomId: string): RoomData | undefined {
+    const cached = this.getRoom(roomId);
+    if (cached || !this.isPremium(roomId) || !this.storage) return cached;
+    const saved = this.storage.load(roomId);
+    if (!saved) return;
+
+    const recordSizes = new Map(Object.entries(saved.boardRecords).map(([id, record]) =>
+      [id, Buffer.byteLength(JSON.stringify(record), 'utf8')],
+    ));
+    const boardBytes = Array.from(recordSizes.values()).reduce((sum, size) => sum + size, 0);
+    if (this.totalBoardBytes + boardBytes > MAX_TOTAL_BOARD_BYTES) {
+      this.pruneIdleRooms(Date.now(), true);
+      if (this.totalBoardBytes + boardBytes > MAX_TOTAL_BOARD_BYTES) {
+        throw new Error('Insufficient memory to open a saved room');
+      }
+    }
+
+    const room = this.getOrCreateRoom(roomId);
+    Object.assign(room, saved, { boardRecordSizes: recordSizes, boardBytes });
+    this.totalBoardBytes += boardBytes;
+    return room;
+  }
+
+  roomPremiumChanged(roomId: string, premium: boolean): void {
+    if (!this.storage) return;
+    if (!premium) {
+      this.storage.remove(roomId);
+      const room = this.getRoom(roomId);
+      if (room) room.lastActivityAt = Date.now();
+      return;
+    }
+    const room = this.getRoom(roomId);
+    if (room) this.storage.queue(room);
+  }
+
+  persistRoom(roomId: string): void {
+    const room = this.getRoom(roomId);
+    if (room) this.storage?.queue(room);
+  }
+
+  async settleRuns(): Promise<void> {
+    const runs = this.listRooms().flatMap((room) => room.activeRun ? [room.activeRun] : []);
+    for (const run of runs) run.cancel();
+    await Promise.allSettled(runs.map((run) => run.done));
+  }
 
   limitsFor(roomId: string) {
     return roomLimits(this.isPremium(roomId));
@@ -193,6 +243,7 @@ export class RoomStore {
     const room = this.getOrCreateRoom(roomId);
     room.code = code;
     room.lastActivityAt = Date.now();
+    this.storage?.queue(room);
   }
 
   applyBoardDiff(roomId: string, input: unknown): BoardRecordsDiff | null {
@@ -247,6 +298,7 @@ export class RoomStore {
     }
 
     const hasChanges = Object.values(accepted).some((records) => Object.keys(records).length > 0);
+    if (hasChanges) this.storage?.queue(room);
     return hasChanges ? accepted : null;
   }
 
@@ -258,6 +310,7 @@ export class RoomStore {
       room.terminal.splice(0, room.terminal.length - limit);
     }
     room.lastActivityAt = Date.now();
+    this.storage?.queue(room);
   }
 
   clearTerminal(roomId: string): void {
@@ -265,12 +318,14 @@ export class RoomStore {
     room.terminal = [];
     room.lastExitCode = null;
     room.lastActivityAt = Date.now();
+    this.storage?.queue(room);
   }
 
   updateTheme(roomId: string, theme: RoomTheme): RoomTheme {
     const room = this.getOrCreateRoom(roomId);
     room.theme = theme;
     room.lastActivityAt = Date.now();
+    this.storage?.queue(room);
     return room.theme;
   }
 
@@ -303,17 +358,23 @@ export class RoomStore {
     if (!room) return false;
     room.admissionLocked = admissionLocked;
     room.lastActivityAt = Date.now();
+    this.storage?.queue(room);
     return true;
   }
 
-  pruneIdleRooms(now = Date.now()): number {
+  pruneIdleRooms(now = Date.now(), underMemoryPressure = false): number {
     let pruned = 0;
-    for (const [roomId, room] of this.rooms.entries()) {
-      if (room.participants.size === 0 && !room.isRunning && !room.admissionLocked && now - room.lastActivityAt > this.limitsFor(roomId).idleMs) {
-        this.totalBoardBytes -= room.boardBytes;
-        this.rooms.delete(roomId);
-        pruned++;
+    for (const [roomId, room] of this.rooms) {
+      if (room.participants.size || room.isRunning || this.storage?.isDirty(roomId)) continue;
+      const idleLimit = this.limitsFor(roomId).idleMs;
+      if (idleLimit === null) {
+        if (!this.storage || (!underMemoryPressure && now - room.lastActivityAt <= STANDARD_IDLE_MS)) continue;
+      } else if (room.admissionLocked || now - room.lastActivityAt <= idleLimit) {
+        continue;
       }
+      this.totalBoardBytes -= room.boardBytes;
+      this.rooms.delete(roomId);
+      pruned++;
     }
     return pruned;
   }

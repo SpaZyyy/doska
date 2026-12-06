@@ -17,8 +17,10 @@ export interface RoomLimits {
   outputBytes: number;
   terminalEntries: number;
   editorSelections: number;
-  idleMs: number;
+  idleMs: number | null;
 }
+
+export const STANDARD_IDLE_MS = 6 * hour;
 
 export const STANDARD_ROOM_LIMITS: Readonly<RoomLimits> = {
   imageBytes: 10 * MiB,
@@ -35,7 +37,7 @@ export const STANDARD_ROOM_LIMITS: Readonly<RoomLimits> = {
   outputBytes: 50 * KiB,
   terminalEntries: 400,
   editorSelections: 32,
-  idleMs: 6 * hour,
+  idleMs: STANDARD_IDLE_MS,
 };
 
 export const PREMIUM_ROOM_LIMITS: Readonly<RoomLimits> = {
@@ -53,7 +55,7 @@ export const PREMIUM_ROOM_LIMITS: Readonly<RoomLimits> = {
   outputBytes: 256 * KiB,
   terminalEntries: 1600,
   editorSelections: 128,
-  idleMs: 24 * hour,
+  idleMs: null,
 };
 
 export function roomLimits(premium: boolean): Readonly<RoomLimits> {

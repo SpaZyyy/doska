@@ -20,7 +20,7 @@ import {
 } from '../shared/protocol.ts';
 import { PREMIUM_ROOM_LIMITS } from '../shared/roomLimits.ts';
 import { runPythonCode } from './pythonRunner.ts';
-import { RoomStore } from './roomStore.ts';
+import type { RoomStore } from './roomStore.ts';
 import type { ModerationStore } from './moderation.ts';
 import type { BoardAssets } from './boardAssets.ts';
 
@@ -39,6 +39,7 @@ export function attachSocketServer(
   allowedOrigins: string[] | boolean,
   moderation: ModerationStore,
   boardAssets: BoardAssets,
+  store: RoomStore,
 ) {
   const io = new SocketIOServer(httpServer, {
     cors: {
@@ -49,7 +50,6 @@ export function attachSocketServer(
     maxHttpBufferSize: PREMIUM_ROOM_LIMITS.boardUpdateBytes,
   });
 
-  const store = new RoomStore((roomId) => moderation.isPremiumRoom(roomId));
   let activeRuns = 0;
 
   const cleanupInterval = setInterval(() => {
@@ -133,7 +133,15 @@ export function attachSocketServer(
         return;
       }
 
-      if (currentRoomId !== rawRoomId && store.getRoom(rawRoomId)?.admissionLocked) {
+      let restoredRoom;
+      try {
+        restoredRoom = store.restoreRoom(rawRoomId);
+      } catch (error) {
+        console.error('Could not open saved room:', rawRoomId, error);
+        socket.emit('room-error', { message: 'Не удалось открыть сохранённую комнату. Попробуйте позже.' });
+        return;
+      }
+      if (currentRoomId !== rawRoomId && restoredRoom?.admissionLocked) {
         socket.emit('room-error', { message: 'Администратор временно закрыл вход в эту комнату.' });
         return;
       }
@@ -407,6 +415,7 @@ export function attachSocketServer(
           room.activeRun = null;
           room.activeRunUserId = null;
           room.lastExitCode = result.exitCode;
+          store.persistRoom(roomId);
 
           const finishedPayload: ExecutionFinishedPayload = {
             roomId,
@@ -466,6 +475,7 @@ export function attachSocketServer(
       }
     },
     roomPremiumChanged(roomId, premium) {
+      store.roomPremiumChanged(roomId, premium);
       io.to(roomId).emit('room-premium', { roomId, premium });
     },
     participantBanned(userId) {

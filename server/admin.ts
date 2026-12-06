@@ -192,6 +192,7 @@ export function createAdminRouter(
       res.status(400).json({ message: 'Укажите, открыт ли вход в комнату.' });
       return;
     }
+    store.restoreRoom(roomId);
     if (!store.setAdmissionLocked(roomId, locked)) {
       res.status(404).json({ message: 'Комната уже закрылась.' });
       return;
@@ -206,6 +207,7 @@ export function createAdminRouter(
       res.status(400).json({ message: 'Укажите корректный идентификатор комнаты и режим.' });
       return;
     }
+    if (!premium && moderation.isPremiumRoom(roomId)) store.restoreRoom(roomId);
     moderation.setPremiumRoom(roomId, premium);
     notifications.roomPremiumChanged(roomId, premium);
     res.sendStatus(204);

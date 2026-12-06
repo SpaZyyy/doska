@@ -11,10 +11,17 @@ async function startServer() {
   const PORT = Number(process.env.PORT ?? 3000);
   const isProd = process.env.NODE_ENV === 'production';
 
-  const { app, httpServer, disposeBoardAssets } = createBackendServer();
+  const { app, httpServer, disposeBoardAssets, shutdown } = createBackendServer();
   process.once('exit', disposeBoardAssets);
-  process.once('SIGINT', () => process.exit(130));
-  process.once('SIGTERM', () => process.exit(143));
+  const stop = () => {
+    httpServer.close();
+    void shutdown().then(() => process.exit(0), (error) => {
+      console.error('Could not close the board server:', error);
+      process.exit(1);
+    });
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

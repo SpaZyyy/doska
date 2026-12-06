@@ -1,16 +1,20 @@
 import cors from 'cors';
 import express, { type Express } from 'express';
+import { join } from 'node:path';
 import http, { type Server as HttpServer } from 'node:http';
 import { attachSocketServer } from './socketHandler.ts';
 import { createAdminRouter } from './admin.ts';
 import { ModerationStore } from './moderation.ts';
 import { roomLimits } from '../shared/roomLimits.ts';
 import { BoardAssets } from './boardAssets.ts';
+import { premiumStorageDirectory, PremiumRoomStorage } from './premiumRooms.ts';
+import { RoomStore } from './roomStore.ts';
 
 export interface BackendServerContext {
   app: Express;
   httpServer: HttpServer;
   disposeBoardAssets: () => void;
+  shutdown: () => Promise<void>;
 }
 
 export function createBackendServer(): BackendServerContext {
@@ -23,10 +27,29 @@ export function createBackendServer(): BackendServerContext {
     : true;
 
   const moderation = new ModerationStore();
-  const boardAssets = new BoardAssets((roomId) => roomLimits(moderation.isPremiumRoom(roomId)));
+  const isPremium = (roomId: string) => moderation.isPremiumRoom(roomId);
+  const directory = premiumStorageDirectory();
+  const boardAssets = new BoardAssets((roomId) => roomLimits(isPremium(roomId)), {
+    directory: join(directory, 'media'),
+    isPremium,
+  });
+  const storage = new PremiumRoomStorage(directory, isPremium, (room) => {
+    const media = Object.values(room.boardRecords).flatMap((record) =>
+      record.typeName === 'asset' && (record.type === 'image' || record.type === 'video') ? [record.props.src] : [],
+    );
+    boardAssets.archiveRoomAssets(room.roomId, media);
+  }, (roomId) => boardAssets.removeRoomArchive(roomId));
+  const store = new RoomStore(isPremium, storage);
   const disposeBoardAssets = () => boardAssets.dispose();
-  httpServer.once('close', disposeBoardAssets);
-  const { store, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation, boardAssets);
+  const { io, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation, boardAssets, store);
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = () => shutdownPromise ??= (async () => {
+    io.disconnectSockets(true);
+    await store.settleRuns();
+    await storage.flush();
+    disposeBoardAssets();
+  })();
+  httpServer.once('close', () => { void shutdown(); });
   app.use('/api/admin', createAdminRouter(store, moderation, notifications));
 
   app.use(
@@ -43,5 +66,5 @@ export function createBackendServer(): BackendServerContext {
     res.json({ ok: true, runtime: 'python3', timestamp: Date.now() });
   });
 
-  return { app, httpServer, disposeBoardAssets };
+  return { app, httpServer, disposeBoardAssets, shutdown };
 }

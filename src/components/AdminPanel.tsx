@@ -228,7 +228,7 @@ export default function AdminPanel() {
 
           <section aria-labelledby="admin-premium-title" className="mt-8 rounded-xl border border-slate-800 bg-[#151f2e] p-4 sm:p-5">
             <h2 id="admin-premium-title" className="text-xl font-semibold">Премиум комната</h2>
-            <p className="mt-2 text-sm text-slate-300">Увеличенные лимиты доски, файлов и Python. Режим можно включить до первого входа в комнату.</p>
+            <p className="mt-2 text-sm text-slate-300">Увеличенные лимиты доски, файлов и Python. Содержимое хранится бессрочно, пока включён премиум.</p>
             <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={addPremiumRoom}>
               <label className="min-w-0 grow text-sm text-slate-200 sm:grow-0">
                 Код комнаты
@@ -277,7 +277,7 @@ export default function AdminPanel() {
                               <>Активность <time dateTime={new Date(room.lastActivityAt).toISOString()}>
                                 {activityDate.format(room.lastActivityAt)}
                               </time></>
-                            ) : 'Комната ещё не открыта'}
+                            ) : 'Нет активной сессии'}
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
