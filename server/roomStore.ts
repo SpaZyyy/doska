@@ -11,13 +11,13 @@ import {
   type RoomTheme,
   type TerminalEntry,
 } from '../shared/protocol.ts';
+import { roomLimits, STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
 import type { PythonExecutionHandle } from './pythonRunner.ts';
 
-export const MAX_TERMINAL_ENTRIES = 400;
-export const MAX_BOARD_RECORDS = 5000;
-const MAX_BOARD_BYTES = 16 * 1024 * 1024;
+export const MAX_TERMINAL_ENTRIES = STANDARD_ROOM_LIMITS.terminalEntries;
+export const MAX_BOARD_RECORDS = STANDARD_ROOM_LIMITS.boardRecords;
+const MAX_TOTAL_BOARD_BYTES = 160 * 1024 * 1024;
 const BOARD_RECORD_TYPES = createTLSchema().types;
-const ROOM_IDLE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export interface RoomData {
   roomId: string;
@@ -38,6 +38,13 @@ export interface RoomData {
 
 export class RoomStore {
   private readonly rooms = new Map<string, RoomData>();
+  private totalBoardBytes = 0;
+
+  constructor(private readonly isPremium: (roomId: string) => boolean = () => false) {}
+
+  limitsFor(roomId: string) {
+    return roomLimits(this.isPremium(roomId));
+  }
 
   getOrCreateRoom(roomId: string): RoomData {
     let room = this.rooms.get(roomId);
@@ -192,6 +199,7 @@ export class RoomStore {
     if (!isRecordMap(input)) return null;
 
     const room = this.getOrCreateRoom(roomId);
+    const limits = this.limitsFor(roomId);
     const accepted: BoardRecordsDiff = { added: {}, updated: {}, removed: {} };
 
     if (isRecordMap(input.removed)) {
@@ -199,7 +207,9 @@ export class RoomStore {
         const previous = room.boardRecords[id];
         if (!isDocumentRecord(id, record)) continue;
 
-        room.boardBytes -= room.boardRecordSizes.get(id) ?? 0;
+        const removedSize = room.boardRecordSizes.get(id) ?? 0;
+        room.boardBytes -= removedSize;
+        this.totalBoardBytes -= removedSize;
         room.boardRecordSizes.delete(id);
         delete room.boardRecords[id];
         accepted.removed[id] = previous ?? record;
@@ -209,15 +219,17 @@ export class RoomStore {
     const upsert = (id: string, record: unknown) => {
       if (Object.hasOwn(accepted.removed, id) || !isDocumentRecord(id, record)) return;
       const previous = room.boardRecords[id];
-      if (!previous && room.boardRecordSizes.size >= MAX_BOARD_RECORDS) return;
+      if (!previous && room.boardRecordSizes.size >= limits.boardRecords) return;
 
       const size = Buffer.byteLength(JSON.stringify(record), 'utf8');
-      const total = room.boardBytes - (room.boardRecordSizes.get(id) ?? 0) + size;
-      if (total > MAX_BOARD_BYTES) return;
+      const addedBytes = size - (room.boardRecordSizes.get(id) ?? 0);
+      if (addedBytes > 0 && (room.boardBytes + addedBytes > limits.boardBytes ||
+          this.totalBoardBytes + addedBytes > MAX_TOTAL_BOARD_BYTES)) return;
 
       room.boardRecords[id] = record;
       room.boardRecordSizes.set(id, size);
-      room.boardBytes = total;
+      room.boardBytes += addedBytes;
+      this.totalBoardBytes += addedBytes;
       if (previous && !Object.hasOwn(accepted.added, id)) {
         accepted.updated[id] = [previous, record];
       } else {
@@ -241,8 +253,9 @@ export class RoomStore {
   appendTerminal(roomId: string, entry: TerminalEntry): void {
     const room = this.getOrCreateRoom(roomId);
     room.terminal.push(entry);
-    if (room.terminal.length > MAX_TERMINAL_ENTRIES) {
-      room.terminal.splice(0, room.terminal.length - MAX_TERMINAL_ENTRIES);
+    const limit = this.limitsFor(roomId).terminalEntries;
+    if (room.terminal.length > limit) {
+      room.terminal.splice(0, room.terminal.length - limit);
     }
     room.lastActivityAt = Date.now();
   }
@@ -276,6 +289,7 @@ export class RoomStore {
       lastExitCode: room.lastExitCode,
       participantCount: room.participants.size,
       self,
+      premium: this.isPremium(room.roomId),
       participants: this.getParticipantsList(room),
     };
   }
@@ -295,7 +309,8 @@ export class RoomStore {
   pruneIdleRooms(now = Date.now()): number {
     let pruned = 0;
     for (const [roomId, room] of this.rooms.entries()) {
-      if (room.participants.size === 0 && !room.isRunning && !room.admissionLocked && now - room.lastActivityAt > ROOM_IDLE_TTL_MS) {
+      if (room.participants.size === 0 && !room.isRunning && !room.admissionLocked && now - room.lastActivityAt > this.limitsFor(roomId).idleMs) {
+        this.totalBoardBytes -= room.boardBytes;
         this.rooms.delete(roomId);
         pruned++;
       }

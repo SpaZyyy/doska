@@ -4,10 +4,13 @@ import http, { type Server as HttpServer } from 'node:http';
 import { attachSocketServer } from './socketHandler.ts';
 import { createAdminRouter } from './admin.ts';
 import { ModerationStore } from './moderation.ts';
+import { roomLimits } from '../shared/roomLimits.ts';
+import { BoardAssets } from './boardAssets.ts';
 
 export interface BackendServerContext {
   app: Express;
   httpServer: HttpServer;
+  disposeBoardAssets: () => void;
 }
 
 export function createBackendServer(): BackendServerContext {
@@ -20,7 +23,10 @@ export function createBackendServer(): BackendServerContext {
     : true;
 
   const moderation = new ModerationStore();
-  const { store, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation);
+  const boardAssets = new BoardAssets((roomId) => roomLimits(moderation.isPremiumRoom(roomId)));
+  const disposeBoardAssets = () => boardAssets.dispose();
+  httpServer.once('close', disposeBoardAssets);
+  const { store, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation, boardAssets);
   app.use('/api/admin', createAdminRouter(store, moderation, notifications));
 
   app.use(
@@ -30,11 +36,12 @@ export function createBackendServer(): BackendServerContext {
     })
   );
 
+  app.use('/api/board-assets', boardAssets.router());
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, runtime: 'python3', timestamp: Date.now() });
   });
 
-  return { app, httpServer };
+  return { app, httpServer, disposeBoardAssets };
 }

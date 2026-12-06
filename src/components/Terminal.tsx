@@ -8,17 +8,19 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ExecutionFinishedPayload, TerminalEntry } from '../../shared/protocol';
+import type { RoomLimits } from '../../shared/roomLimits';
 import { formatDurationMs } from '../utils/splitMath';
 
 interface TerminalProps {
   entries: TerminalEntry[];
   isRunning: boolean;
   lastResult: ExecutionFinishedPayload | null;
+  limits: Readonly<RoomLimits>;
   canClear: boolean;
   onClear: () => void;
 }
 
-export function Terminal({ entries, isRunning, lastResult, canClear, onClear }: TerminalProps) {
+export function Terminal({ entries, isRunning, lastResult, limits, canClear, onClear }: TerminalProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -46,7 +48,7 @@ export function Terminal({ entries, isRunning, lastResult, canClear, onClear }: 
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-amber-600 dark:text-amber-300 whitespace-nowrap shrink-0 tabular-nums">
           <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Таймаут (10 с)</span>
+          <span>Таймаут ({(lastResult.timeoutMs ?? limits.executionMs) / 1000} с)</span>
           <span aria-hidden="true" className="terminal-duration text-slate-400 dark:text-[#4B5565]">
             ·
           </span>
@@ -61,7 +63,7 @@ export function Terminal({ entries, isRunning, lastResult, canClear, onClear }: 
       return (
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-amber-600 dark:text-amber-300 whitespace-nowrap shrink-0 tabular-nums">
           <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Лимит вывода 50 КБ</span>
+          <span>Лимит вывода {(lastResult.maxOutputBytes ?? limits.outputBytes) / 1024} КБ</span>
           <span aria-hidden="true" className="terminal-duration text-slate-400 dark:text-[#4B5565]">
             ·
           </span>

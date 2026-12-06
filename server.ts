@@ -11,7 +11,10 @@ async function startServer() {
   const PORT = Number(process.env.PORT ?? 3000);
   const isProd = process.env.NODE_ENV === 'production';
 
-  const { app, httpServer } = createBackendServer();
+  const { app, httpServer, disposeBoardAssets } = createBackendServer();
+  process.once('exit', disposeBoardAssets);
+  process.once('SIGINT', () => process.exit(130));
+  process.once('SIGTERM', () => process.exit(143));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

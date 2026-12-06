@@ -5,7 +5,6 @@ import * as monaco from 'monaco-editor';
 import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import { Download, FileCode2, Play, Square } from 'lucide-react';
 import {
-  MAX_EDITOR_SELECTIONS,
   PARTICIPANT_COLORS,
   type EditorCursorState,
   type RoomParticipant,
@@ -33,6 +32,7 @@ interface CodeEditorProps {
   isRunning: boolean;
   readOnly: boolean;
   canRun: boolean;
+  maxSelections: number;
   remotePeers: RoomParticipant[];
   onLocalCodeChange: (nextCode: string) => void;
   onLocalCursorChange: (cursor: EditorCursorState | null) => void;
@@ -76,6 +76,7 @@ export function CodeEditor({
   isRunning,
   readOnly,
   canRun,
+  maxSelections,
   remotePeers,
   onLocalCodeChange,
   onLocalCursorChange,
@@ -91,6 +92,8 @@ export function CodeEditor({
   const isRemoteUpdateRef = useRef(false);
   const lastAppliedSyncVersionRef = useRef<number>(remoteSyncVersion);
   const latestCodePropRef = useRef<string>(code);
+  const maxSelectionsRef = useRef(maxSelections);
+  maxSelectionsRef.current = maxSelections;
   const onRunCodeRef = useRef(onRunCode);
   const onLocalCursorChangeRef = useRef(onLocalCursorChange);
 
@@ -266,7 +269,7 @@ export function CodeEditor({
       if (!position) return;
       const selections = (editor.getSelections() ?? [])
         .filter((range) => !range.isEmpty())
-        .slice(0, MAX_EDITOR_SELECTIONS)
+        .slice(0, maxSelectionsRef.current)
         .map(({ startLineNumber, startColumn, endLineNumber, endColumn }) => ({
           startLineNumber, startColumn, endLineNumber, endColumn,
         }));

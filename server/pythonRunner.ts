@@ -1,13 +1,17 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
-export const DEFAULT_TIMEOUT_MS = 10_000;
-export const DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024;
-export const MAX_CODE_BYTES = 100 * 1024;
+import { STANDARD_ROOM_LIMITS } from '../shared/roomLimits.ts';
+
+export const DEFAULT_TIMEOUT_MS = STANDARD_ROOM_LIMITS.executionMs;
+export const DEFAULT_MAX_OUTPUT_BYTES = STANDARD_ROOM_LIMITS.outputBytes;
+export const MAX_CODE_BYTES = STANDARD_ROOM_LIMITS.codeBytes;
 
 export interface PythonRunOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
+  maxCodeBytes?: number;
+  memoryBytes?: number;
   onChunk: (stream: 'stdout' | 'stderr' | 'system', text: string) => void;
 }
 
@@ -36,17 +40,17 @@ const SANDBOX_ARGS = [
   '--ro-bind', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64',
   '--size', '16777216', '--tmpfs', '/tmp', '--dev', '/dev', '--chdir', '/tmp',
   '--', '/usr/bin/prlimit',
-  '--as=67108864', '--nproc=1', '--nofile=64', '--fsize=4194304', '--core=0',
-  '--', '/usr/bin/python3', '-I', '-u', '-',
 ];
 
 export function runPythonCode(code: string, options: PythonRunOptions): PythonExecutionHandle {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+  const maxCodeBytes = options.maxCodeBytes ?? MAX_CODE_BYTES;
+  const memoryBytes = options.memoryBytes ?? STANDARD_ROOM_LIMITS.pythonMemoryBytes;
   const startedAt = Date.now();
 
-  if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) {
-    options.onChunk('system', 'Ошибка: размер скрипта превышает допустимый лимит (100 КБ).\n');
+  if (Buffer.byteLength(code, 'utf8') > maxCodeBytes) {
+    options.onChunk('system', `Ошибка: размер скрипта превышает допустимый лимит (${maxCodeBytes / 1024} КБ).\n`);
     return {
       cancel: () => {},
       done: Promise.resolve({
@@ -59,7 +63,11 @@ export function runPythonCode(code: string, options: PythonRunOptions): PythonEx
     };
   }
 
-  const child = spawn('/usr/bin/bwrap', SANDBOX_ARGS, {
+  const child = spawn('/usr/bin/bwrap', [
+    ...SANDBOX_ARGS, `--as=${memoryBytes}`,
+    '--nproc=1', '--nofile=64', '--fsize=4194304', '--core=0',
+    '--', '/usr/bin/python3', '-I', '-u', '-',
+  ], {
     cwd: '/',
     env: { LANG: 'C.UTF-8' },
     stdio: ['pipe', 'pipe', 'pipe'],

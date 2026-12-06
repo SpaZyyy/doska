@@ -18,6 +18,7 @@ import {
   type TerminalOutputPayload,
   type ThemeChangePayload,
 } from '../shared/protocol';
+import { roomLimits } from '../shared/roomLimits';
 import { CodeEditor } from './components/CodeEditor';
 import { SplitPane } from './components/SplitPane';
 import { Terminal } from './components/Terminal';
@@ -76,6 +77,10 @@ export default function App() {
   const [participantCount, setParticipantCount] = useState<number>(1);
   const [roomError, setRoomError] = useState<{ message: string; blocked?: boolean } | null>(null);
   const [permissions, setPermissions] = useState<RoomPermissions>(DEFAULT_ROOM_PERMISSIONS);
+
+  const [premium, setPremium] = useState(false);
+  const limits = roomLimits(premium);
+  const activeLimits = useRef(limits);
 
   // Code state
   const [code, setCode] = useState<string>(DEFAULT_PYTHON_CODE);
@@ -142,9 +147,18 @@ export default function App() {
       setRoomError(error);
     });
 
+    const applyRoomPremium = (enabled: boolean) => {
+      activeLimits.current = roomLimits(enabled);
+      setPremium(enabled);
+    };
+    client.on('room-premium', (state: { roomId: string; premium: boolean }) => {
+      if (state.roomId === roomId) applyRoomPremium(state.premium);
+    });
+
     client.on('room-state', (state: RoomStatePayload) => {
       if (state.roomId !== roomId) return;
       setRoomError(null);
+      applyRoomPremium(state.premium === true);
       setPermissions(state.permissions ?? DEFAULT_ROOM_PERMISSIONS);
       if (state.theme === 'dark' || state.theme === 'light') {
         setTheme(state.theme);
@@ -228,7 +242,7 @@ export default function App() {
 
     client.on('terminal-output', (payload: TerminalOutputPayload) => {
       if (payload.roomId !== roomId) return;
-      setTerminalEntries((prev) => [...prev, payload.entry]);
+      setTerminalEntries((prev) => [...prev, payload.entry].slice(-activeLimits.current.terminalEntries));
     });
 
     client.on('execution-finished', (payload: ExecutionFinishedPayload) => {
@@ -675,6 +689,11 @@ export default function App() {
         </div>
       </header>
 
+      {premium && (
+        <div className="shrink-0 border-b border-amber-300/20 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900 dark:bg-amber-950/35 dark:text-amber-200">
+          Премиум комната
+        </div>
+      )}
       {disabledFeatures.length > 0 && (
         <p role="status" className="shrink-0 border-b border-amber-300/20 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950/35 dark:text-amber-200">
           Администратор ограничил: {disabledFeatures.join(', ')}.
@@ -696,6 +715,7 @@ export default function App() {
               socket={socket}
               roomId={roomId}
               theme={theme}
+              limits={limits}
               initialRecords={initialBoardRecords}
               initialRecordsVersion={initialBoardVersion}
               readOnly={!permissions.draw}
@@ -719,6 +739,7 @@ export default function App() {
                   isRunning={isRunning}
                   readOnly={!permissions.editCode}
                   canRun={permissions.runCode}
+                  maxSelections={limits.editorSelections}
                   remotePeers={remotePeers}
                   onLocalCodeChange={handleLocalCodeChange}
                   onLocalCursorChange={handleLocalEditorCursorChange}
@@ -731,6 +752,7 @@ export default function App() {
                   entries={terminalEntries}
                   isRunning={isRunning}
                   lastResult={lastExecutionResult}
+                  limits={limits}
                   canClear={permissions.runCode}
                   onClear={handleClearTerminal}
                 />

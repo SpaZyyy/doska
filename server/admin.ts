@@ -199,6 +199,18 @@ export function createAdminRouter(
     res.sendStatus(204);
   });
 
+  router.patch('/rooms/:roomId/premium', (req, res) => {
+    const { roomId } = req.params;
+    const premium: unknown = req.body?.premium;
+    if (!isValidRoomId(roomId) || typeof premium !== 'boolean') {
+      res.status(400).json({ message: 'Укажите корректный идентификатор комнаты и режим.' });
+      return;
+    }
+    moderation.setPremiumRoom(roomId, premium);
+    notifications.roomPremiumChanged(roomId, premium);
+    res.sendStatus(204);
+  });
+
   router.post('/rooms/:roomId/stop', (req, res) => {
     const roomId = req.params.roomId;
     const room = isValidRoomId(roomId) ? store.getRoom(roomId) : undefined;
@@ -259,6 +271,7 @@ function listAdminRooms(store: RoomStore, moderation: ModerationStore): AdminRoo
     rooms.set(room.roomId, {
       roomId: room.roomId,
       hasRoom: true,
+      premium: moderation.isPremiumRoom(room.roomId),
       admissionLocked: room.admissionLocked,
       isRunning: room.isRunning,
       lastActivityAt: room.lastActivityAt,
@@ -276,12 +289,26 @@ function listAdminRooms(store: RoomStore, moderation: ModerationStore): AdminRoo
       rooms.set(rule.roomId, {
         roomId: rule.roomId,
         hasRoom: false,
+        premium: moderation.isPremiumRoom(rule.roomId),
         admissionLocked: false,
         isRunning: false,
         lastActivityAt: rule.updatedAt,
         participants: [],
       });
     }
+  }
+
+  for (const roomId of moderation.listPremiumRooms()) {
+    if (rooms.has(roomId)) continue;
+    rooms.set(roomId, {
+      roomId,
+      hasRoom: false,
+      premium: true,
+      admissionLocked: false,
+      isRunning: false,
+      lastActivityAt: 0,
+      participants: [],
+    });
   }
 
   for (const room of rooms.values()) {

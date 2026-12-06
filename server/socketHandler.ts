@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import type { TLAsset } from '@tldraw/tlschema';
 import { Server as SocketIOServer } from 'socket.io';
 import {
   isValidRoomId,
-  MAX_EDITOR_SELECTIONS,
   isValidTheme,
   type BoardCursorBroadcast,
   type EditorCursorBroadcast,
@@ -18,12 +18,15 @@ import {
   type TerminalOutputPayload,
   type ThemeChangePayload,
 } from '../shared/protocol.ts';
-import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner.ts';
+import { PREMIUM_ROOM_LIMITS } from '../shared/roomLimits.ts';
+import { runPythonCode } from './pythonRunner.ts';
 import { RoomStore } from './roomStore.ts';
 import type { ModerationStore } from './moderation.ts';
+import type { BoardAssets } from './boardAssets.ts';
 
 export interface ModerationNotifications {
   permissionsChanged: (roomId: string, userId: string) => void;
+  roomPremiumChanged: (roomId: string, premium: boolean) => void;
   participantBanned: (userId: string) => void;
 }
 
@@ -35,6 +38,7 @@ export function attachSocketServer(
   httpServer: HttpServer,
   allowedOrigins: string[] | boolean,
   moderation: ModerationStore,
+  boardAssets: BoardAssets,
 ) {
   const io = new SocketIOServer(httpServer, {
     cors: {
@@ -42,16 +46,18 @@ export function attachSocketServer(
       methods: ['GET', 'POST'],
       credentials: true,
     },
-    maxHttpBufferSize: 10 * 1024 * 1024, // 10 MB to support drag-and-drop images on tldraw
+    maxHttpBufferSize: PREMIUM_ROOM_LIMITS.boardUpdateBytes,
   });
 
-  const store = new RoomStore();
+  const store = new RoomStore((roomId) => moderation.isPremiumRoom(roomId));
   let activeRuns = 0;
 
   const cleanupInterval = setInterval(() => {
     store.pruneIdleRooms();
+    boardAssets.prune((roomId) => Boolean(store.getRoom(roomId)));
   }, 30 * 60 * 1000);
   cleanupInterval.unref();
+  httpServer.once('close', () => clearInterval(cleanupInterval));
 
   const identities = new WeakMap<IncomingMessage, { userId: string; fresh: boolean }>();
   const identify = (request: IncomingMessage) => {
@@ -80,6 +86,14 @@ export function attachSocketServer(
     let currentRoomId: string | null = null;
     const allowed = (roomId: string, permission: RoomPermission) =>
       !moderation.isBanned(userId) && moderation.permissionsFor(roomId, userId)[permission];
+
+    const uploadToken = boardAssets.allowUploads((roomId) =>
+      currentRoomId === roomId && allowed(roomId, 'draw'),
+    );
+    socket.on('board-upload-token', (ack: unknown) => {
+      if (typeof ack !== 'function') return;
+      ack(currentRoomId && allowed(currentRoomId, 'draw') ? uploadToken : null);
+    });
 
     const broadcastUsers = (roomId: string) => {
       const room = store.getRoom(roomId);
@@ -247,7 +261,7 @@ export function attachSocketServer(
         nextCursor = { lineNumber, column };
         if (Array.isArray(selections)) {
           nextCursor.selections = selections
-            .slice(0, MAX_EDITOR_SELECTIONS)
+            .slice(0, store.limitsFor(currentRoomId).editorSelections)
             .map(readEditorSelection)
             .filter((range) => range !== null);
         }
@@ -271,7 +285,7 @@ export function attachSocketServer(
       if (!currentRoomId || !allowed(currentRoomId, 'editCode') || !payload || typeof payload !== 'object') return;
       const { code } = payload as { code?: unknown };
       if (typeof code !== 'string') return;
-      if (Buffer.byteLength(code, 'utf8') > MAX_CODE_BYTES) return;
+      if (Buffer.byteLength(code, 'utf8') > store.limitsFor(currentRoomId).codeBytes) return;
 
       store.updateCode(currentRoomId, code);
       socket.to(currentRoomId).emit('code-change', {
@@ -284,8 +298,16 @@ export function attachSocketServer(
     socket.on('board-change', (payload: unknown) => {
       if (!currentRoomId || !allowed(currentRoomId, 'draw') || !payload || typeof payload !== 'object') return;
       const { changes } = payload as { changes?: unknown };
+      if (!changes || Buffer.byteLength(JSON.stringify(changes), 'utf8') > store.limitsFor(currentRoomId).boardUpdateBytes) return;
       const diff = store.applyBoardDiff(currentRoomId, changes);
       if (!diff) return;
+
+      const records = [...Object.values(diff.added), ...Object.values(diff.updated).map((pair) => pair[1])];
+      for (const record of records as TLAsset[]) {
+        if (record.typeName === 'asset' && (record.type === 'image' || record.type === 'video')) {
+          boardAssets.retain(currentRoomId, record.props.src);
+        }
+      }
 
       socket.to(currentRoomId).emit('board-change', {
         roomId: currentRoomId,
@@ -323,8 +345,9 @@ export function attachSocketServer(
           ? (payload as { code: string }).code
           : room.code;
 
-      const errorMessage = Buffer.byteLength(rawCode, 'utf8') > MAX_CODE_BYTES
-        ? 'Ошибка: размер кода превышает 100 КБ.\n'
+      const limits = store.limitsFor(roomId);
+      const errorMessage = Buffer.byteLength(rawCode, 'utf8') > limits.codeBytes
+        ? `Ошибка: размер кода превышает ${limits.codeBytes / 1024} КБ.\n`
         : activeRuns >= MAX_CONCURRENT_PYTHON_RUNS
           ? 'Все среды Python заняты. Повторите запуск через несколько секунд.\n'
           : null;
@@ -357,6 +380,10 @@ export function attachSocketServer(
       io.to(roomId).emit('execution-started', startedPayload);
 
       const handle = runPythonCode(rawCode, {
+        timeoutMs: limits.executionMs,
+        maxCodeBytes: limits.codeBytes,
+        maxOutputBytes: limits.outputBytes,
+        memoryBytes: limits.pythonMemoryBytes,
         onChunk: (stream, text) => {
           const entry: TerminalEntry = {
             id: crypto.randomUUID(),
@@ -388,6 +415,8 @@ export function attachSocketServer(
             timedOut: result.timedOut,
             outputTruncated: result.outputTruncated,
             durationMs: result.durationMs,
+            timeoutMs: limits.executionMs,
+            maxOutputBytes: limits.outputBytes,
           };
           io.to(roomId).emit('execution-finished', finishedPayload);
         })
@@ -417,6 +446,7 @@ export function attachSocketServer(
     });
 
     socket.on('disconnect', () => {
+      boardAssets.revokeUploads(uploadToken);
       leaveCurrentRoom();
     });
   });
@@ -434,6 +464,9 @@ export function attachSocketServer(
           permissions,
         });
       }
+    },
+    roomPremiumChanged(roomId, premium) {
+      io.to(roomId).emit('room-premium', { roomId, premium });
     },
     participantBanned(userId) {
       for (const room of store.listRooms()) {

@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import {
   DEFAULT_ROOM_PERMISSIONS,
+  isValidRoomId,
   type AdminBan,
   type RoomPermission,
   type RoomPermissions,
@@ -23,6 +24,7 @@ interface ModerationData {
   signingKey: string;
   bans: AdminBan[];
   restrictions: Restriction[];
+  premiumRooms?: string[];
 }
 
 function restrictionKey(roomId: string, userId: string): string {
@@ -34,12 +36,14 @@ export class ModerationStore {
   private readonly signingKey: Buffer;
   private bans: Map<string, AdminBan>;
   private restrictions: Map<string, Restriction>;
+  private premiumRooms: Set<string>;
 
   constructor() {
     const state = this.load();
     this.signingKey = Buffer.from(state.signingKey, 'hex');
     this.bans = new Map(state.bans.map((ban) => [ban.userId, ban]));
     this.restrictions = new Map(state.restrictions.map((rule) => [restrictionKey(rule.roomId, rule.userId), rule]));
+    this.premiumRooms = new Set(state.premiumRooms ?? []);
   }
 
   private load(): ModerationData {
@@ -48,7 +52,8 @@ export class ModerationStore {
     try {
       const saved = JSON.parse(readFileSync(this.filename, 'utf8')) as Partial<ModerationData>;
       if (saved.version !== 1 || typeof saved.signingKey !== 'string' ||
-          !/^[a-f0-9]{64}$/i.test(saved.signingKey) || !Array.isArray(saved.bans) || !Array.isArray(saved.restrictions)) {
+          !/^[a-f0-9]{64}$/i.test(saved.signingKey) || !Array.isArray(saved.bans) || !Array.isArray(saved.restrictions) ||
+          (saved.premiumRooms !== undefined && (!Array.isArray(saved.premiumRooms) || !saved.premiumRooms.every(isValidRoomId)))) {
         throw new Error('Invalid saved moderation state.');
       }
       return saved as ModerationData;
@@ -59,7 +64,11 @@ export class ModerationStore {
     }
   }
 
-  private save(bans: Map<string, AdminBan>, restrictions: Map<string, Restriction>): void {
+  private save(
+    bans: Map<string, AdminBan>,
+    restrictions: Map<string, Restriction>,
+    premiumRooms = this.premiumRooms,
+  ): void {
     if (this.filename) {
       const temporary = `${this.filename}.${randomBytes(8).toString('hex')}.tmp`;
       const data: ModerationData = {
@@ -67,6 +76,7 @@ export class ModerationStore {
         signingKey: this.signingKey.toString('hex'),
         bans: Array.from(bans.values()),
         restrictions: Array.from(restrictions.values()),
+        premiumRooms: Array.from(premiumRooms),
       };
       const fd = openSync(temporary, 'wx', 0o600);
       try {
@@ -84,6 +94,23 @@ export class ModerationStore {
     }
     this.bans = bans;
     this.restrictions = restrictions;
+    this.premiumRooms = premiumRooms;
+  }
+
+  isPremiumRoom(roomId: string): boolean {
+    return this.premiumRooms.has(roomId);
+  }
+
+  listPremiumRooms(): string[] {
+    return Array.from(this.premiumRooms);
+  }
+
+  setPremiumRoom(roomId: string, premium: boolean): void {
+    if (this.isPremiumRoom(roomId) === premium) return;
+    const updated = new Set(this.premiumRooms);
+    if (premium) updated.add(roomId);
+    else updated.delete(roomId);
+    this.save(this.bans, this.restrictions, updated);
   }
 
   createParticipantId(): string {

@@ -8,6 +8,8 @@ export interface TerminalEntry {
   timestamp: number;
 }
 
+export const BOARD_ASSET_PREFIX = '/api/board-assets/';
+
 export interface BoardRecordsDiff {
   added: Record<string, unknown>;
   updated: Record<string, [unknown, unknown]>;
@@ -25,8 +27,6 @@ export interface BoardCursorState {
   visible: boolean;
   lastActivityTimestamp: number;
 }
-
-export const MAX_EDITOR_SELECTIONS = 32;
 
 export interface EditorSelectionRange {
   startLineNumber: number;
@@ -65,6 +65,7 @@ export interface AdminParticipantSummary {
 export interface AdminRoomSummary {
   roomId: string;
   hasRoom: boolean;
+  premium: boolean;
   admissionLocked: boolean;
   isRunning: boolean;
   lastActivityAt: number;
@@ -88,6 +89,7 @@ export interface RoomStatePayload {
   participantCount: number;
   self: RoomParticipant;
   permissions?: RoomPermissions;
+  premium?: boolean;
   participants: RoomParticipant[];
 }
 
@@ -113,6 +115,8 @@ export interface ExecutionFinishedPayload {
   timedOut: boolean;
   outputTruncated: boolean;
   durationMs: number;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
 }
 
 export interface RoomUsersPayload {

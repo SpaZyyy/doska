@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowUpRight, LockKeyhole, LogOut, RefreshCw, Square } from 'lucide-react';
-import type { AdminBan, AdminRoomSummary, RoomPermission } from '../../shared/protocol';
+import { isValidRoomId, type AdminBan, type AdminRoomSummary, type RoomPermission } from '../../shared/protocol';
 
 type View = 'loading' | 'login' | 'dashboard' | 'unavailable';
 
@@ -36,6 +36,8 @@ export default function AdminPanel() {
   const [rooms, setRooms] = useState<AdminRoomSummary[]>([]);
   const [bans, setBans] = useState<AdminBan[]>([]);
   const [key, setKey] = useState('');
+  const [premiumRoomId, setPremiumRoomId] = useState('');
+  const [pendingPremium, setPendingPremium] = useState<{ roomId: string; enabled: boolean } | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [pendingPermission, setPendingPermission] = useState<{ field: string; allowed: boolean } | null>(null);
@@ -120,6 +122,28 @@ export default function AdminPanel() {
     });
   };
 
+  const setRoomPremium = async (roomId: string, premium: boolean, afterSave?: () => void) => {
+    if (pending) return;
+    setPendingPremium({ roomId, enabled: premium });
+    try {
+      await mutate(`/rooms/${encodeURIComponent(roomId)}/premium`, {
+        method: 'PATCH',
+        body: JSON.stringify({ premium }),
+      }, async () => {
+        afterSave?.();
+        await refresh();
+      });
+    } finally {
+      setPendingPremium(null);
+    }
+  };
+
+  const addPremiumRoom = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const roomId = premiumRoomId.trim();
+    if (isValidRoomId(roomId)) void setRoomPremium(roomId, true, () => setPremiumRoomId(''));
+  };
+
   const participantsCount = new Set(rooms.flatMap((room) =>
     room.participants.filter((participant) => participant.connectionCount > 0).map((participant) => participant.userId),
   )).size;
@@ -202,6 +226,28 @@ export default function AdminPanel() {
 
           {error && <p className="mt-5 rounded-lg border border-rose-900 bg-rose-950/40 p-3 text-sm text-rose-200" role="alert">{error}</p>}
 
+          <section aria-labelledby="admin-premium-title" className="mt-8 rounded-xl border border-slate-800 bg-[#151f2e] p-4 sm:p-5">
+            <h2 id="admin-premium-title" className="text-xl font-semibold">Премиум комната</h2>
+            <p className="mt-2 text-sm text-slate-300">Увеличенные лимиты доски, файлов и Python. Режим можно включить до первого входа в комнату.</p>
+            <form className="mt-3 flex flex-wrap items-end gap-2" onSubmit={addPremiumRoom}>
+              <label className="min-w-0 grow text-sm text-slate-200 sm:grow-0">
+                Код комнаты
+                <input
+                  className="mt-1 block min-h-10 w-full rounded-lg border border-slate-600 bg-[#0d1522] px-3 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                  value={premiumRoomId}
+                  onChange={(event) => setPremiumRoomId(event.target.value)}
+                  maxLength={32}
+                  autoComplete="off"
+                  spellCheck={false}
+                  required
+                />
+              </label>
+              <button className={actionClass} type="submit" disabled={pending || !isValidRoomId(premiumRoomId.trim())}>
+                Включить премиум
+              </button>
+            </form>
+          </section>
+
           <section aria-labelledby="admin-rooms-title" className="mt-8">
             <h2 id="admin-rooms-title" className="text-xl font-semibold">Комнаты</h2>
             {rooms.length === 0 ? (
@@ -212,6 +258,7 @@ export default function AdminPanel() {
               <ul className="mt-4 divide-y divide-slate-800 overflow-hidden rounded-xl border border-slate-800 bg-[#151f2e]">
                 {rooms.map((room) => {
                   const path = `/rooms/${encodeURIComponent(room.roomId)}`;
+                  const premium = pendingPremium?.roomId === room.roomId ? pendingPremium.enabled : room.premium;
                   return (
                     <li key={room.roomId} className="p-4 sm:p-5">
                       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -226,39 +273,53 @@ export default function AdminPanel() {
                             <ArrowUpRight className="size-4 shrink-0" aria-hidden="true" />
                           </a>
                           <p className="mt-1 text-xs text-slate-400">
-                            Активность <time dateTime={new Date(room.lastActivityAt).toISOString()}>
-                              {activityDate.format(room.lastActivityAt)}
-                            </time>
+                            {room.lastActivityAt > 0 ? (
+                              <>Активность <time dateTime={new Date(room.lastActivityAt).toISOString()}>
+                                {activityDate.format(room.lastActivityAt)}
+                              </time></>
+                            ) : 'Комната ещё не открыта'}
                           </p>
                         </div>
-                        {room.hasRoom && (
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className={`mr-1 text-xs font-medium ${room.admissionLocked ? 'text-amber-300' : 'text-emerald-300'}`}>
-                              {room.admissionLocked ? 'Вход закрыт' : 'Вход открыт'}
-                            </span>
-                            <button
-                              className={actionClass}
-                              type="button"
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className={`${actionClass} ${premium ? 'border-amber-600 text-amber-200' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="size-4 accent-amber-400"
+                              checked={premium}
                               disabled={pending}
-                              onClick={() => { void mutate(path, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ admissionLocked: !room.admissionLocked }),
-                              }, refresh); }}
-                            >
-                              {room.admissionLocked ? 'Разрешить вход' : 'Запретить вход'}
-                            </button>
-                            {room.isRunning && (
+                              onChange={(event) => { void setRoomPremium(room.roomId, event.target.checked); }}
+                            />
+                            Премиум комната
+                          </label>
+                          {room.hasRoom && (
+                            <>
+                              <span className={`mr-1 text-xs font-medium ${room.admissionLocked ? 'text-amber-300' : 'text-emerald-300'}`}>
+                                {room.admissionLocked ? 'Вход закрыт' : 'Вход открыт'}
+                              </span>
                               <button
                                 className={actionClass}
                                 type="button"
                                 disabled={pending}
-                                onClick={() => { void mutate(`${path}/stop`, { method: 'POST' }, refresh); }}
+                                onClick={() => { void mutate(path, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ admissionLocked: !room.admissionLocked }),
+                                }, refresh); }}
                               >
-                                <Square className="size-3.5" aria-hidden="true" /> Остановить Python
+                                {room.admissionLocked ? 'Разрешить вход' : 'Запретить вход'}
                               </button>
-                            )}
-                          </div>
-                        )}
+                              {room.isRunning && (
+                                <button
+                                  className={actionClass}
+                                  type="button"
+                                  disabled={pending}
+                                  onClick={() => { void mutate(`${path}/stop`, { method: 'POST' }, refresh); }}
+                                >
+                                  <Square className="size-3.5" aria-hidden="true" /> Остановить Python
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
                       {room.participants.length === 0 ? (
                         <p className="mt-4 text-sm text-slate-400">Нет подключений</p>
