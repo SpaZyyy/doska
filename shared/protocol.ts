@@ -8,6 +8,9 @@ export interface TerminalEntry {
   timestamp: number;
 }
 
+export const BOARD_ASSET_PREFIX = '/api/board-assets/';
+export const MAX_BOARD_IMAGE_BYTES = 10 * 1024 * 1024;
+
 export interface BoardRecordsDiff {
   added: Record<string, unknown>;
   updated: Record<string, [unknown, unknown]>;

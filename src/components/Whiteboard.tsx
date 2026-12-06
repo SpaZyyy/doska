@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Tldraw,
+  createShapesForAssets,
   react,
   type Editor,
+  type TLAsset,
   type TLRecord,
   type TLUiOverrides,
 } from 'tldraw';
@@ -16,6 +18,7 @@ import type {
 import { PeerPointers, usePointerPresence } from './PeerPointers';
 import type { PointerPoint } from '../utils/cursorSmoothing';
 import { computeZoomedCamera } from '../utils/splitMath';
+import { BoardImageUploadError, createBoardAssetStore } from '../services/boardAssets';
 
 interface WhiteboardProps {
   socket: Socket | null;
@@ -148,6 +151,12 @@ export function Whiteboard({
 
   const [mountedEditor, setMountedEditor] = useState<Editor | null>(null);
   const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [uploadCount, setUploadCount] = useState(0);
+  const [uploadError, setUploadError] = useState('');
+  const assets = useMemo(() => createBoardAssetStore(() => ({
+    socket: socketRef.current,
+    roomId: roomIdRef.current,
+  })), []);
 
   socketRef.current = socket;
   roomIdRef.current = roomId;
@@ -335,6 +344,38 @@ export function Whiteboard({
         bufferedRemoteDiffsRef.current = [];
       }
 
+      // Publish a pasted shape only after its file is available to other participants.
+      editor.registerExternalContentHandler('files', async ({ files, point }) => {
+        if (editor.getIsReadonly()) return;
+        const pageId = editor.getCurrentPageId();
+        const position = point ?? (editor.inputs.shiftKey
+          ? editor.inputs.currentPagePoint.clone()
+          : editor.getViewportPageBounds().center);
+        if (files.length > editor.options.maxFilesAtOnce) {
+          setUploadError('Слишком много файлов для одной вставки.');
+          return;
+        }
+
+        setUploadError('');
+        setUploadCount((count) => count + 1);
+        try {
+          const loaded: TLAsset[] = [];
+          for (const file of files) {
+            try {
+              const asset = await editor.getAssetForExternalContent({ type: 'file', file });
+              if (asset) loaded.push(asset);
+            } catch (error) {
+              setUploadError(error instanceof BoardImageUploadError ? error.message : 'Не удалось вставить файл.');
+            }
+          }
+          if (editorRef.current === editor && !editor.getIsReadonly() && editor.getCurrentPageId() === pageId) {
+            await createShapesForAssets(editor, loaded, position);
+          }
+        } finally {
+          setUploadCount((count) => count - 1);
+        }
+      });
+
       unsubscribeCameraRef.current?.();
       unsubscribeCameraRef.current = editor.store.listen(
         () => {
@@ -374,6 +415,29 @@ export function Whiteboard({
     }
   };
 
+  const handleImagePaste = (event: React.ClipboardEvent<HTMLElement>) => {
+    const editor = editorRef.current;
+    const target = event.target;
+    if (!editor || editor.getIsReadonly() || !editor.getInstanceState().isFocused ||
+        editor.getEditingShapeId() || editor.menus.hasAnyOpenMenus() ||
+        !editor.user.getAreKeyboardShortcutsEnabled() ||
+        (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea')))) return;
+
+    const files = Array.from(event.clipboardData.files);
+    if (!files.length || !files.every((file) => file.type.startsWith('image/'))) return;
+    if (/\bdata-tldraw\b/.test(event.clipboardData.getData('text/html')) ||
+        /\bdata-tldraw\b/.test(event.clipboardData.getData('text/plain'))) return;
+
+    // Capture the file from this paste event before the browser clipboard changes.
+    event.preventDefault();
+    event.stopPropagation();
+    const pasteAtCursor = editor.inputs.shiftKey !== editor.user.getIsPasteAtCursorMode();
+    const point = pasteAtCursor ? editor.inputs.currentPagePoint.clone() : undefined;
+    void editor.putExternalContent({ type: 'files', files, point }).catch(() => {
+      setUploadError('Не удалось вставить изображение.');
+    });
+  };
+
   const handleZoomOut = () => {
     const editor = editorRef.current;
     if (!editor) return;
@@ -403,14 +467,27 @@ export function Whiteboard({
         pointerHandlers.onPointerDownCapture(event);
       }}
       onFocusCapture={(event) => focusBoard(event.target)}
+      onPasteCapture={handleImagePaste}
       className="whiteboard-host h-full w-full bg-[#F9FAFB] dark:bg-[#101216]"
     >
       <Tldraw
+        assets={assets}
         onMount={handleMount}
         overrides={boardShortcuts}
         autoFocus={false}
         licenseKey={import.meta.env.VITE_TLDRAW_LICENSE_KEY}
       />
+
+      {(uploadCount > 0 || uploadError) && (
+        <div className="absolute left-1/2 top-14 z-40 flex max-w-[90%] -translate-x-1/2 items-center gap-2 rounded-lg border border-slate-400/40 bg-white px-3 py-2 text-sm text-slate-800 shadow-md dark:bg-slate-900 dark:text-slate-100">
+          {uploadError ? (
+            <>
+              <span role="alert">{uploadError}</span>
+              <button type="button" className="px-1 text-base" aria-label="Закрыть сообщение" onClick={() => setUploadError('')}>×</button>
+            </>
+          ) : <span role="status">Загружаю файлы…</span>}
+        </div>
+      )}
 
       <PeerPointers
         socket={socket}

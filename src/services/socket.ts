@@ -1,10 +1,11 @@
 import { io, type Socket } from 'socket.io-client';
 
-export function createRoomSocket(): Socket {
-  const configuredUrl = import.meta.env.VITE_SOCKET_URL?.trim();
-  const targetUrl = configuredUrl || window.location.origin;
+export function getBoardServerUrl(): string {
+  return import.meta.env.VITE_SOCKET_URL?.trim() || window.location.origin;
+}
 
-  return io(targetUrl, {
+export function createRoomSocket(): Socket {
+  return io(getBoardServerUrl(), {
     transports: ['websocket', 'polling'],
     withCredentials: true,
     reconnection: true,

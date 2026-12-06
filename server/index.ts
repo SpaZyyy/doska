@@ -4,6 +4,7 @@ import http, { type Server as HttpServer } from 'node:http';
 import { attachSocketServer } from './socketHandler.ts';
 import { createAdminRouter } from './admin.ts';
 import { ModerationStore } from './moderation.ts';
+import { BoardAssets } from './boardAssets.ts';
 
 export interface BackendServerContext {
   app: Express;
@@ -20,7 +21,8 @@ export function createBackendServer(): BackendServerContext {
     : true;
 
   const moderation = new ModerationStore();
-  const { store, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation);
+  const boardAssets = new BoardAssets();
+  const { store, notifications } = attachSocketServer(httpServer, allowedOrigins, moderation, boardAssets);
   app.use('/api/admin', createAdminRouter(store, moderation, notifications));
 
   app.use(
@@ -30,6 +32,7 @@ export function createBackendServer(): BackendServerContext {
     })
   );
 
+  app.use('/api/board-assets', boardAssets.router());
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import type { TLAsset } from '@tldraw/tlschema';
 import { Server as SocketIOServer } from 'socket.io';
 import {
   isValidRoomId,
@@ -21,6 +22,7 @@ import {
 import { MAX_CODE_BYTES, runPythonCode } from './pythonRunner.ts';
 import { RoomStore } from './roomStore.ts';
 import type { ModerationStore } from './moderation.ts';
+import type { BoardAssets } from './boardAssets.ts';
 
 export interface ModerationNotifications {
   permissionsChanged: (roomId: string, userId: string) => void;
@@ -35,6 +37,7 @@ export function attachSocketServer(
   httpServer: HttpServer,
   allowedOrigins: string[] | boolean,
   moderation: ModerationStore,
+  boardAssets: BoardAssets,
 ) {
   const io = new SocketIOServer(httpServer, {
     cors: {
@@ -42,7 +45,7 @@ export function attachSocketServer(
       methods: ['GET', 'POST'],
       credentials: true,
     },
-    maxHttpBufferSize: 10 * 1024 * 1024, // 10 MB to support drag-and-drop images on tldraw
+    maxHttpBufferSize: 10 * 1024 * 1024, // Legacy inline media and board updates.
   });
 
   const store = new RoomStore();
@@ -50,6 +53,7 @@ export function attachSocketServer(
 
   const cleanupInterval = setInterval(() => {
     store.pruneIdleRooms();
+    boardAssets.prune((roomId) => Boolean(store.getRoom(roomId)));
   }, 30 * 60 * 1000);
   cleanupInterval.unref();
 
@@ -80,6 +84,14 @@ export function attachSocketServer(
     let currentRoomId: string | null = null;
     const allowed = (roomId: string, permission: RoomPermission) =>
       !moderation.isBanned(userId) && moderation.permissionsFor(roomId, userId)[permission];
+
+    const uploadToken = boardAssets.allowUploads((roomId) =>
+      currentRoomId === roomId && allowed(roomId, 'draw'),
+    );
+    socket.on('board-upload-token', (ack: unknown) => {
+      if (typeof ack !== 'function') return;
+      ack(currentRoomId && allowed(currentRoomId, 'draw') ? uploadToken : null);
+    });
 
     const broadcastUsers = (roomId: string) => {
       const room = store.getRoom(roomId);
@@ -287,6 +299,13 @@ export function attachSocketServer(
       const diff = store.applyBoardDiff(currentRoomId, changes);
       if (!diff) return;
 
+      const records = [...Object.values(diff.added), ...Object.values(diff.updated).map((pair) => pair[1])];
+      for (const record of records as TLAsset[]) {
+        if (record.typeName === 'asset' && record.type === 'image') {
+          boardAssets.retain(currentRoomId, record.props.src);
+        }
+      }
+
       socket.to(currentRoomId).emit('board-change', {
         roomId: currentRoomId,
         changes: diff,
@@ -417,6 +436,7 @@ export function attachSocketServer(
     });
 
     socket.on('disconnect', () => {
+      boardAssets.revokeUploads(uploadToken);
       leaveCurrentRoom();
     });
   });
