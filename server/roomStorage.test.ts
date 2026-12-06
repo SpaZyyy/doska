@@ -11,7 +11,7 @@ import { createBackendServer } from './index.ts';
 import { RoomStorage } from './roomStorage.ts';
 import { roomLimits, STANDARD_IDLE_MS } from '../shared/roomLimits.ts';
 import { RoomStore } from './roomStore.ts';
-import { DEFAULT_PYTHON_CODE, type RoomStatePayload } from '../shared/protocol.ts';
+import { DEFAULT_PYTHON_CODE, type BoardImagePreview, type RoomStatePayload } from '../shared/protocol.ts';
 
 function next<T>(socket: Socket, event: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -103,8 +103,10 @@ test('ordinary and premium rooms restore board content and media until their ret
   const before = await start();
   const writer = await before.connect();
   const reader = await before.connect();
-  await joinRoom(writer, roomId);
-  await joinRoom(reader, roomId);
+  const writerState = await joinRoom(writer, roomId);
+  const readerState = await joinRoom(reader, roomId);
+  assert.match(writerState.boardUploadToken ?? '', /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(writerState.boardUploadToken, readerState.boardUploadToken);
 
   async function uploadImage(room: string, content: Buffer): Promise<string> {
     const token = await writer.timeout(3000).emitWithAck('board-upload-token');
@@ -125,9 +127,9 @@ test('ordinary and premium rooms restore board content and media until their ret
     type: 'image',
     props: { src, name: 'lesson.png', w: 1, h: 1, mimeType: 'image/png', isAnimated: false },
   }) as TLImageAsset;
-  const boardUpdate = next(reader, 'board-change');
+  const boardUpdate = next<{ imagePreviews: BoardImagePreview[] }>(reader, 'board-change');
   writer.emit('board-change', { changes: { added: { [page.id]: page, [image.id]: image } } });
-  await boardUpdate;
+  assert.deepEqual((await boardUpdate).imagePreviews, [{ src, dataUrl: 'data:image/png;base64,' + bytes.toString('base64') }]);
 
   const save = await before.authenticate();
   assert.equal((await save(roomId + '/premium', { premium: true })).status, 204);
@@ -160,6 +162,7 @@ test('ordinary and premium rooms restore board content and media until their ret
   assert.equal(state.premium, true);
   assert.deepEqual(state.boardRecords, { [page.id]: page, [image.id]: image });
   assert.equal(state.code, code);
+  assert.deepEqual(state.boardPreviews, [{ src, dataUrl: 'data:image/png;base64,' + bytes.toString('base64') }]);
   const restoredImage = await fetch(after.base + src);
   assert.equal(restoredImage.status, 200);
   assert.deepEqual(Buffer.from(await restoredImage.arrayBuffer()), bytes);

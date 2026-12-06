@@ -6,6 +6,7 @@ import {
   DEFAULT_PYTHON_CODE,
   DEFAULT_ROOM_PERMISSIONS,
   MAX_USER_NAME_LENGTH,
+  type BoardImagePreview,
   type EditorCursorBroadcast,
   type EditorCursorState,
   type ExecutionFinishedPayload,
@@ -91,6 +92,8 @@ export default function App() {
   const [initialBoardRecords, setInitialBoardRecords] = useState<Record<string, unknown> | null>(
     null
   );
+  const [initialBoardPreviews, setInitialBoardPreviews] = useState<BoardImagePreview[]>([]);
+  const [boardUploadGrant, setBoardUploadGrant] = useState<{ socketId: string; token: string } | null>(null);
   const [initialBoardVersion, setInitialBoardVersion] = useState<number>(0);
 
   // Terminal & execution state
@@ -140,6 +143,7 @@ export default function App() {
     client.on('connect', join);
 
     client.on('disconnect', () => {
+      setBoardUploadGrant(null);
       setConnectionState('reconnecting');
     });
 
@@ -167,6 +171,10 @@ export default function App() {
       setCode(state.code);
       setRemoteSyncVersion((v) => v + 1);
       setInitialBoardRecords(state.boardRecords);
+      setInitialBoardPreviews(state.boardPreviews ?? []);
+      setBoardUploadGrant(state.boardUploadToken && state.self
+        ? { socketId: state.self.socketId, token: state.boardUploadToken }
+        : null);
       setInitialBoardVersion((v) => v + 1);
       setTerminalEntries(state.terminal);
       setIsRunning(state.isRunning);
@@ -717,6 +725,8 @@ export default function App() {
               theme={theme}
               limits={limits}
               initialRecords={initialBoardRecords}
+              initialPreviews={initialBoardPreviews}
+              uploadToken={boardUploadGrant && boardUploadGrant.socketId === socket?.id ? boardUploadGrant.token : null}
               initialRecordsVersion={initialBoardVersion}
               readOnly={!permissions.draw}
             />

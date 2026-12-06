@@ -9,6 +9,16 @@ export interface TerminalEntry {
 }
 
 export const BOARD_ASSET_PREFIX = '/api/board-assets/';
+export const MAX_BOARD_IMAGE_PREVIEW_BYTES = 128 * 1024;
+export const BOARD_IMAGE_PREVIEW_TYPES: ReadonlySet<string> = new Set([
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/apng', 'image/avif',
+]);
+
+export interface BoardImagePreview {
+  src: string;
+  dataUrl: string;
+}
+
 
 export interface BoardRecordsDiff {
   added: Record<string, unknown>;
@@ -83,6 +93,8 @@ export interface RoomStatePayload {
   theme: RoomTheme;
   code: string;
   boardRecords: Record<string, unknown>;
+  boardPreviews?: BoardImagePreview[];
+  boardUploadToken?: string | null;
   terminal: TerminalEntry[];
   isRunning: boolean;
   lastExitCode: number | null;

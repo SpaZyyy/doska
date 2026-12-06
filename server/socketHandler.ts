@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
-import type { TLAsset } from '@tldraw/tlschema';
+import type { TLRecord } from '@tldraw/tlschema';
 import { Server as SocketIOServer } from 'socket.io';
 import {
   isValidRoomId,
@@ -12,7 +12,9 @@ import {
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
   type PointerSurface,
+  type RoomParticipant,
   type RoomPermission,
+  type RoomStatePayload,
   type RoomUsersPayload,
   type TerminalEntry,
   type TerminalOutputPayload,
@@ -20,7 +22,7 @@ import {
 } from '../shared/protocol.ts';
 import { PREMIUM_ROOM_LIMITS } from '../shared/roomLimits.ts';
 import { runPythonCode } from './pythonRunner.ts';
-import type { RoomStore } from './roomStore.ts';
+import type { RoomData, RoomStore } from './roomStore.ts';
 import type { ModerationStore } from './moderation.ts';
 import type { BoardAssets } from './boardAssets.ts';
 
@@ -83,6 +85,19 @@ export function attachSocketServer(
     if (fresh) headers['Set-Cookie'] = moderation.identityCookie(userId);
   });
 
+  const sendRoomState = (room: RoomData, participant: RoomParticipant) => {
+    const socket = io.sockets.sockets.get(participant.socketId);
+    if (!socket) return;
+    const permissions = moderation.permissionsFor(room.roomId, participant.userId);
+    const boardPreviews = boardAssets.imagePreviews(boardAssetSources(Object.values(room.boardRecords).reverse()));
+    socket.emit('room-state', {
+      ...store.serializeRoomState(room, participant),
+      permissions,
+      boardUploadToken: permissions.draw ? socket.data.boardUploadToken : null,
+      boardPreviews,
+    } satisfies RoomStatePayload);
+  };
+
   io.on('connection', (socket) => {
     const { userId } = identify(socket.request);
     socket.data.userId = userId;
@@ -99,6 +114,7 @@ export function attachSocketServer(
     const uploadToken = boardAssets.allowUploads((roomId) =>
       currentRoomId === roomId && allowed(roomId, 'draw'),
     );
+    socket.data.boardUploadToken = uploadToken;
     socket.on('board-upload-token', (ack: unknown) => {
       if (typeof ack !== 'function') return;
       ack(currentRoomId && allowed(currentRoomId, 'draw') ? uploadToken : null);
@@ -169,10 +185,7 @@ export function attachSocketServer(
       );
 
       // Send full authoritative room state to the newly joined participant
-      socket.emit('room-state', {
-        ...store.serializeRoomState(room, participant),
-        permissions: moderation.permissionsFor(rawRoomId, userId),
-      });
+      sendRoomState(room, participant);
 
       // Notify everyone in the room of updated participant list
       broadcastUsers(rawRoomId);
@@ -320,15 +333,13 @@ export function attachSocketServer(
       if (!diff) return;
 
       const records = [...Object.values(diff.added), ...Object.values(diff.updated).map((pair) => pair[1])];
-      for (const record of records as TLAsset[]) {
-        if (record.typeName === 'asset' && (record.type === 'image' || record.type === 'video')) {
-          boardAssets.retain(currentRoomId, record.props.src);
-        }
-      }
+      const sources = [...boardAssetSources(records as TLRecord[])];
+      for (const src of sources) boardAssets.retain(currentRoomId, src);
 
       socket.to(currentRoomId).emit('board-change', {
         roomId: currentRoomId,
         changes: diff,
+        imagePreviews: boardAssets.imagePreviews(sources),
         senderId: socket.id,
       });
     });
@@ -477,10 +488,7 @@ export function attachSocketServer(
       if (!permissions.runCode && room.activeRunUserId === userId) room.activeRun?.cancel();
       for (const participant of room.participants.values()) {
         if (participant.userId !== userId) continue;
-        io.sockets.sockets.get(participant.socketId)?.emit('room-state', {
-          ...store.serializeRoomState(room, participant),
-          permissions,
-        });
+        sendRoomState(room, participant);
       }
     },
     roomPremiumChanged(roomId, premium) {
@@ -500,6 +508,14 @@ export function attachSocketServer(
   };
 
   return { io, store, notifications };
+}
+
+function* boardAssetSources(records: Iterable<TLRecord>): Iterable<string | null> {
+  for (const record of records) {
+    if (record.typeName === 'asset' && (record.type === 'image' || record.type === 'video')) {
+      yield record.props.src;
+    }
+  }
 }
 
 function isEditorCoordinate(value: unknown): value is number {

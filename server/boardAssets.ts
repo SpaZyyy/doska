@@ -7,16 +7,18 @@ import { open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import express from 'express';
-import { BOARD_ASSET_PREFIX, isValidRoomId } from '../shared/protocol.ts';
+import { BOARD_ASSET_PREFIX, BOARD_IMAGE_PREVIEW_TYPES, isValidRoomId, MAX_BOARD_IMAGE_PREVIEW_BYTES, type BoardImagePreview } from '../shared/protocol.ts';
 import { STANDARD_ROOM_LIMITS, type RoomLimits } from '../shared/roomLimits.ts';
 
 const MEDIA_TYPES = new Set([
-  'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml', 'image/gif', 'image/apng', 'image/avif',
+  ...BOARD_IMAGE_PREVIEW_TYPES, 'image/svg+xml',
   'video/mp4', 'video/webm', 'video/quicktime',
 ]);
 const MAX_TOTAL_BYTES = 1024 ** 3;
 const MAX_FILES = 4096;
 const MAX_PARALLEL_UPLOADS = 4;
+const MAX_PREVIEW_BYTES_PER_EVENT = 256 * 1024;
+const MAX_PREVIEWS_PER_EVENT = 8;
 const MEDIA_ID = /^[a-f0-9]{32}$/;
 
 function storageRoot(): string {
@@ -62,6 +64,27 @@ export class BoardAssets {
   retain(roomId: string, src: string | null): void {
     if (!src?.startsWith(BOARD_ASSET_PREFIX)) return;
     this.files.get(src.slice(BOARD_ASSET_PREFIX.length))?.rooms.add(roomId);
+  }
+
+  imagePreviews(sources: Iterable<string | null>): BoardImagePreview[] {
+    const previews: BoardImagePreview[] = [];
+    let remaining = MAX_PREVIEW_BYTES_PER_EVENT;
+    for (const src of new Set(sources)) {
+      if (!src?.startsWith(BOARD_ASSET_PREFIX)) continue;
+      const file = this.files.get(src.slice(BOARD_ASSET_PREFIX.length));
+      if (!file || file.size > MAX_BOARD_IMAGE_PREVIEW_BYTES || file.size > remaining ||
+          !BOARD_IMAGE_PREVIEW_TYPES.has(file.mediaType)) continue;
+      try {
+        const bytes = readFileSync(file.path);
+        if (bytes.length !== file.size) continue;
+        previews.push({ src, dataUrl: `data:${file.mediaType};base64,${bytes.toString('base64')}` });
+        remaining -= bytes.length;
+        if (previews.length >= MAX_PREVIEWS_PER_EVENT || remaining === 0) break;
+      } catch {
+        // The authoritative file URL is still present in the board record.
+      }
+    }
+    return previews;
   }
 
   archiveRoomAssets(roomId: string, sources: Iterable<string | null>): void {
@@ -232,7 +255,7 @@ export class BoardAssets {
         return;
       }
       if (this.activeUploads >= MAX_PARALLEL_UPLOADS) {
-        res.status(429).json({ message: 'Слишком много загрузок. Попробуйте ещё раз.' });
+        res.set('Retry-After', '1').status(429).json({ message: 'Слишком много загрузок. Попробуйте ещё раз.' });
         return;
       }
 
@@ -307,7 +330,7 @@ export class BoardAssets {
         'Content-Type': file.mediaType,
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
-        'Cache-Control': 'private, max-age=3600',
+        'Cache-Control': 'private, max-age=3600, immutable',
       }).sendFile(file.path, (error) => {
         if (error && (error as NodeJS.ErrnoException).code !== 'ECONNABORTED') next(error);
       });

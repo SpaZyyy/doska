@@ -12,6 +12,7 @@ import 'tldraw/tldraw.css';
 import { Minus, Plus } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type {
+  BoardImagePreview,
   BoardRecordsDiff,
   RoomTheme,
 } from '../../shared/protocol';
@@ -27,6 +28,8 @@ interface WhiteboardProps {
   theme: RoomTheme;
   initialRecords: Record<string, unknown> | null;
   initialRecordsVersion: number;
+  initialPreviews: readonly BoardImagePreview[];
+  uploadToken: string | null;
   readOnly: boolean;
   limits: Readonly<RoomLimits>;
 }
@@ -136,6 +139,8 @@ export function Whiteboard({
   theme,
   initialRecords,
   initialRecordsVersion,
+  initialPreviews,
+  uploadToken,
   readOnly,
   limits,
 }: WhiteboardProps) {
@@ -146,6 +151,7 @@ export function Whiteboard({
   const themeRef = useRef<RoomTheme>(theme);
   const readOnlyRef = useRef(readOnly);
   const limitsRef = useRef(limits);
+  const uploadTokenRef = useRef(uploadToken);
   const unsubscribeStoreRef = useRef<(() => void) | null>(null);
   const unsubscribeCameraRef = useRef<(() => void) | null>(null);
   const pendingOutboundRef = useRef<BoardRecordsDiff>(createEmptyDiff());
@@ -161,6 +167,7 @@ export function Whiteboard({
     socket: socketRef.current,
     roomId: roomIdRef.current,
     imageBytes: limitsRef.current.imageBytes,
+    uploadToken: uploadTokenRef.current,
   })), []);
 
   socketRef.current = socket;
@@ -168,6 +175,7 @@ export function Whiteboard({
   themeRef.current = theme;
   readOnlyRef.current = readOnly;
   limitsRef.current = limits;
+  uploadTokenRef.current = uploadToken;
 
   useEffect(() => {
     if (!mountedEditor) return;
@@ -302,16 +310,22 @@ export function Whiteboard({
     const editor = editorRef.current;
     if (!editor) return;
 
+    assets.rememberPreviews(initialPreviews);
     applyRecordsToEditor(editor, initialRecords, readOnlyRef.current);
     lastAppliedVersionRef.current = initialRecordsVersion;
-  }, [initialRecords, initialRecordsVersion]);
+  }, [assets, initialPreviews, initialRecords, initialRecordsVersion]);
 
   useEffect(() => {
     if (!socket) return;
 
-    const handleBoardChange = (payload: { roomId?: string; changes?: BoardRecordsDiff }) => {
+    const handleBoardChange = (payload: {
+      roomId?: string;
+      changes?: BoardRecordsDiff;
+      imagePreviews?: BoardImagePreview[];
+    }) => {
       if (!payload?.changes) return;
       if (payload.roomId && payload.roomId !== roomIdRef.current) return;
+      if (payload.imagePreviews) assets.rememberPreviews(payload.imagePreviews);
 
       const editor = editorRef.current;
       if (!editor) {
@@ -324,7 +338,7 @@ export function Whiteboard({
 
     socket.on('board-change', handleBoardChange);
     return () => { socket.off('board-change', handleBoardChange); };
-  }, [socket]);
+  }, [assets, socket]);
 
   // Cleanup board store listeners and pending document changes on unmount
   useEffect(() => {
@@ -349,6 +363,7 @@ export function Whiteboard({
       setZoomPercent(Math.round(editor.getZoomLevel() * 100));
 
       if (initialRecords && initialRecordsVersion !== lastAppliedVersionRef.current) {
+        assets.rememberPreviews(initialPreviews);
         applyRecordsToEditor(editor, initialRecords, readOnlyRef.current);
         lastAppliedVersionRef.current = initialRecordsVersion;
       }
@@ -375,19 +390,24 @@ export function Whiteboard({
         setUploadError('');
         setUploadCount((count) => count + 1);
         try {
-          const loaded: TLAsset[] = [];
-          for (const file of files) {
+          const loadFile = async (file: File): Promise<TLAsset | undefined> => {
+            const { imageBytes } = limitsRef.current;
+            if (file.size > imageBytes) {
+              setUploadError(`Размер файла превышает ${imageBytes / (1024 ** 2)} МБ.`);
+              return;
+            }
             try {
-              const { imageBytes } = limitsRef.current;
-              if (file.size > imageBytes) {
-                setUploadError(`Размер файла превышает ${imageBytes / (1024 ** 2)} МБ.`);
-                continue;
-              }
-              const asset = await editor.getAssetForExternalContent({ type: 'file', file });
-              if (asset) loaded.push(asset);
+              return await editor.getAssetForExternalContent({ type: 'file', file });
             } catch (error) {
               setUploadError(error instanceof BoardImageUploadError ? error.message : 'Не удалось вставить файл.');
             }
+          };
+
+          const loaded: TLAsset[] = [];
+          // Keep the pasted group in order and leave upload capacity for other participants.
+          for (let offset = 0; offset < files.length; offset += 2) {
+            const group = await Promise.all(files.slice(offset, offset + 2).map(loadFile));
+            loaded.push(...group.filter((asset): asset is TLAsset => asset !== undefined));
           }
           if (editorRef.current === editor && !editor.getIsReadonly() && editor.getCurrentPageId() === pageId) {
             await createShapesForAssets(editor, loaded, position);
@@ -426,7 +446,7 @@ export function Whiteboard({
         { source: 'user', scope: 'document' }
       );
     },
-    [flushOutbound, initialRecords, initialRecordsVersion]
+    [assets, flushOutbound, initialPreviews, initialRecords, initialRecordsVersion]
   );
 
   const focusBoard = (target: EventTarget) => {

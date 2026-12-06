@@ -58,6 +58,16 @@ test('room images are fetched independently of board messages and require write 
   const existingFile = await fetch(base + largeAsset.src, { method: 'HEAD' });
   assert.equal(Number(existingFile.headers.get('Content-Length')), largeFile.size);
 
+  const smallSources = await Promise.all([1, 2, 3].map(async (value) => {
+    const file = new Blob([new Uint8Array(100 * 1024).fill(value)], { type: 'image/png' });
+    const result = await upload(file, 'test_room', token);
+    assert.equal(result.status, 201);
+    return ((await result.json()) as { src: string }).src;
+  }));
+  const previews = assets.imagePreviews([src, smallSources[0], ...smallSources]);
+  assert.deepEqual(previews.map((preview) => preview.src), smallSources.slice(0, 2));
+  assert.equal(Buffer.from(previews[0].dataUrl.split(',')[1], 'base64').length, 100 * 1024);
+
   assets.retain('other_room', src);
   assets.prune((roomId) => roomId === 'other_room');
   const retained = await fetch(base + src);
