@@ -12,7 +12,6 @@ import 'tldraw/tldraw.css';
 import { Minus, Plus } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type {
-  BoardImagePreview,
   BoardRecordsDiff,
   RoomTheme,
 } from '../../shared/protocol';
@@ -21,14 +20,13 @@ import { PeerPointers, usePointerPresence } from './PeerPointers';
 import type { PointerPoint } from '../utils/cursorSmoothing';
 import { computeZoomedCamera } from '../utils/splitMath';
 import { BoardImageUploadError, createBoardAssetStore } from '../services/boardAssets';
+import type { RoomBoard } from '../services/roomBoard';
 
 interface WhiteboardProps {
   socket: Socket | null;
   roomId: string;
   theme: RoomTheme;
-  initialRecords: Record<string, unknown> | null;
-  initialRecordsVersion: number;
-  initialPreviews: readonly BoardImagePreview[];
+  roomBoard: RoomBoard;
   uploadToken: string | null;
   readOnly: boolean;
   limits: Readonly<RoomLimits>;
@@ -137,9 +135,7 @@ export function Whiteboard({
   socket,
   roomId,
   theme,
-  initialRecords,
-  initialRecordsVersion,
-  initialPreviews,
+  roomBoard,
   uploadToken,
   readOnly,
   limits,
@@ -154,10 +150,9 @@ export function Whiteboard({
   const uploadTokenRef = useRef(uploadToken);
   const unsubscribeStoreRef = useRef<(() => void) | null>(null);
   const unsubscribeCameraRef = useRef<(() => void) | null>(null);
+  const unsubscribeRoomRef = useRef<(() => void) | null>(null);
   const pendingOutboundRef = useRef<BoardRecordsDiff>(createEmptyDiff());
   const flushTimerRef = useRef<number | null>(null);
-  const bufferedRemoteDiffsRef = useRef<BoardRecordsDiff[]>([]);
-  const lastAppliedVersionRef = useRef<number>(0);
 
   const [mountedEditor, setMountedEditor] = useState<Editor | null>(null);
   const [zoomPercent, setZoomPercent] = useState<number>(100);
@@ -304,42 +299,6 @@ export function Whiteboard({
     mountedEditor.updateInstanceState({ isReadonly: readOnly });
   }, [flushOutbound, mountedEditor, readOnly]);
 
-  // Apply initial room snapshot when received from server
-  useEffect(() => {
-    if (!initialRecords || initialRecordsVersion === lastAppliedVersionRef.current) return;
-    const editor = editorRef.current;
-    if (!editor) return;
-
-    assets.rememberPreviews(initialPreviews);
-    applyRecordsToEditor(editor, initialRecords, readOnlyRef.current);
-    lastAppliedVersionRef.current = initialRecordsVersion;
-  }, [assets, initialPreviews, initialRecords, initialRecordsVersion]);
-
-  useEffect(() => {
-    if (!socket) return;
-
-    const handleBoardChange = (payload: {
-      roomId?: string;
-      changes?: BoardRecordsDiff;
-      imagePreviews?: BoardImagePreview[];
-    }) => {
-      if (!payload?.changes) return;
-      if (payload.roomId && payload.roomId !== roomIdRef.current) return;
-      if (payload.imagePreviews) assets.rememberPreviews(payload.imagePreviews);
-
-      const editor = editorRef.current;
-      if (!editor) {
-        bufferedRemoteDiffsRef.current.push(payload.changes);
-        return;
-      }
-
-      applyDiffToEditor(editor, payload.changes);
-    };
-
-    socket.on('board-change', handleBoardChange);
-    return () => { socket.off('board-change', handleBoardChange); };
-  }, [assets, socket]);
-
   // Cleanup board store listeners and pending document changes on unmount
   useEffect(() => {
     return () => {
@@ -351,6 +310,8 @@ export function Whiteboard({
       unsubscribeStoreRef.current = null;
       unsubscribeCameraRef.current?.();
       unsubscribeCameraRef.current = null;
+      unsubscribeRoomRef.current?.();
+      unsubscribeRoomRef.current = null;
       editorRef.current = null;
     };
   }, []);
@@ -358,22 +319,21 @@ export function Whiteboard({
   const handleMount = useCallback(
     (editor: Editor) => {
       editorRef.current = editor;
-      setMountedEditor(editor);
       editor.user.updateUserPreferences({ colorScheme: themeRef.current, locale: 'ru' });
       setZoomPercent(Math.round(editor.getZoomLevel() * 100));
 
-      if (initialRecords && initialRecordsVersion !== lastAppliedVersionRef.current) {
-        assets.rememberPreviews(initialPreviews);
-        applyRecordsToEditor(editor, initialRecords, readOnlyRef.current);
-        lastAppliedVersionRef.current = initialRecordsVersion;
-      }
-
-      if (bufferedRemoteDiffsRef.current.length > 0) {
-        for (const diff of bufferedRemoteDiffsRef.current) {
-          applyDiffToEditor(editor, diff);
-        }
-        bufferedRemoteDiffsRef.current = [];
-      }
+      unsubscribeRoomRef.current?.();
+      unsubscribeRoomRef.current = roomBoard.subscribe({
+        replace({ records, previews, readOnly }) {
+          assets.rememberPreviews(previews);
+          applyRecordsToEditor(editor, records, readOnly);
+        },
+        apply({ changes, imagePreviews }) {
+          if (imagePreviews) assets.rememberPreviews(imagePreviews);
+          applyDiffToEditor(editor, changes);
+        },
+      });
+      setMountedEditor(editor);
 
       // Publish a pasted shape only after its file is available to other participants.
       editor.registerExternalContentHandler('files', async ({ files, point }) => {
@@ -446,7 +406,7 @@ export function Whiteboard({
         { source: 'user', scope: 'document' }
       );
     },
-    [assets, flushOutbound, initialPreviews, initialRecords, initialRecordsVersion]
+    [assets, flushOutbound, roomBoard]
   );
 
   const focusBoard = (target: EventTarget) => {
@@ -509,6 +469,7 @@ export function Whiteboard({
       }}
       onFocusCapture={(event) => focusBoard(event.target)}
       onPasteCapture={handleImagePaste}
+      style={{ visibility: mountedEditor ? 'visible' : 'hidden' }}
       className="whiteboard-host h-full w-full bg-[#F9FAFB] dark:bg-[#101216]"
     >
       <Tldraw

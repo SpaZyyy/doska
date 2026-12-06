@@ -2,7 +2,11 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import {defineConfig} from 'vite';
+
+const gzipFile = promisify(gzip);
 
 export default defineConfig(() => {
   return {
@@ -25,6 +29,20 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      {
+        name: 'compress-production-assets',
+        apply: 'build',
+        async closeBundle(error?: Error) {
+          if (error) return;
+          const directory = path.resolve(__dirname, 'dist', 'assets');
+          const files = await fs.promises.readdir(directory);
+          await Promise.all(files.filter((file) => /\.(?:js|css)$/.test(file)).map(async (file) => {
+            const filename = path.join(directory, file);
+            const content = await fs.promises.readFile(filename);
+            await fs.promises.writeFile(filename + '.gz', await gzipFile(content));
+          }));
         },
       },
     ],

@@ -1,12 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { nanoid } from 'nanoid';
 import { Check, Link2, Moon, Pencil, Sun, Users } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import {
-  DEFAULT_PYTHON_CODE,
   DEFAULT_ROOM_PERMISSIONS,
   MAX_USER_NAME_LENGTH,
   type BoardImagePreview,
+  type BoardRecordsDiff,
   type EditorCursorBroadcast,
   type EditorCursorState,
   type ExecutionFinishedPayload,
@@ -20,17 +20,30 @@ import {
   type ThemeChangePayload,
 } from '../shared/protocol';
 import { roomLimits } from '../shared/roomLimits';
-import { CodeEditor } from './components/CodeEditor';
 import { SplitPane } from './components/SplitPane';
 import { Terminal } from './components/Terminal';
-import { Whiteboard } from './components/Whiteboard';
+import { createRoomBoard } from './services/roomBoard';
 import { createRoomSocket } from './services/socket';
+import { preloadRoomImages } from './services/roomImages';
 import { formatParticipantCount, resolveOrCreateRoomId } from './utils/splitMath';
 import {
   getOrCreateBrowserUserId,
   getSavedUserName,
   saveBrowserUserName,
 } from './utils/userIdentity';
+
+const whiteboardModule = import('./components/Whiteboard');
+const codeEditorModule = import('./components/CodeEditor');
+const Whiteboard = lazy(() => whiteboardModule.then(({ Whiteboard }) => ({ default: Whiteboard })));
+const CodeEditor = lazy(() => codeEditorModule.then(({ CodeEditor }) => ({ default: CodeEditor })));
+
+function RoomLoading() {
+  return (
+    <p role="status" className="grid h-full place-items-center text-sm text-slate-500 dark:text-slate-400">
+      Открываю комнату…
+    </p>
+  );
+}
 
 type LayoutPreset = 'board' | 'split' | 'code';
 
@@ -84,17 +97,14 @@ export default function App() {
   const activeLimits = useRef(limits);
 
   // Code state
-  const [code, setCode] = useState<string>(DEFAULT_PYTHON_CODE);
-  const codeRef = useRef<string>(DEFAULT_PYTHON_CODE);
+  const [code, setCode] = useState('');
+  const codeRef = useRef('');
   const [remoteSyncVersion, setRemoteSyncVersion] = useState<number>(0);
 
-  // Board initial snapshot state
-  const [initialBoardRecords, setInitialBoardRecords] = useState<Record<string, unknown> | null>(
-    null
-  );
-  const [initialBoardPreviews, setInitialBoardPreviews] = useState<BoardImagePreview[]>([]);
+  const [roomBoard] = useState(createRoomBoard);
+  const [hasRoomState, setHasRoomState] = useState(false);
+  const receivedRoomState = useRef(false);
   const [boardUploadGrant, setBoardUploadGrant] = useState<{ socketId: string; token: string } | null>(null);
-  const [initialBoardVersion, setInitialBoardVersion] = useState<number>(0);
 
   // Terminal & execution state
   const [terminalEntries, setTerminalEntries] = useState<TerminalEntry[]>([]);
@@ -132,7 +142,6 @@ export default function App() {
     setSocket(client);
 
     const join = () => {
-      setConnectionState('connected');
       setSelfSocketId(client.id ?? null);
       client.emit('join-room', {
         roomId,
@@ -162,20 +171,26 @@ export default function App() {
     client.on('room-state', (state: RoomStatePayload) => {
       if (state.roomId !== roomId) return;
       setRoomError(null);
+      setConnectionState('connected');
       applyRoomPremium(state.premium === true);
-      setPermissions(state.permissions ?? DEFAULT_ROOM_PERMISSIONS);
+      const nextPermissions = state.permissions ?? DEFAULT_ROOM_PERMISSIONS;
+      setPermissions(nextPermissions);
       if (state.theme === 'dark' || state.theme === 'light') {
         setTheme(state.theme);
       }
       codeRef.current = state.code;
       setCode(state.code);
       setRemoteSyncVersion((v) => v + 1);
-      setInitialBoardRecords(state.boardRecords);
-      setInitialBoardPreviews(state.boardPreviews ?? []);
+      const previews = state.boardPreviews ?? [];
+      if (!receivedRoomState.current) {
+        preloadRoomImages(state.boardRecords, previews);
+        receivedRoomState.current = true;
+      }
+      roomBoard.replace({ records: state.boardRecords, previews, readOnly: !nextPermissions.draw });
+      setHasRoomState(true);
       setBoardUploadGrant(state.boardUploadToken && state.self
         ? { socketId: state.self.socketId, token: state.boardUploadToken }
         : null);
-      setInitialBoardVersion((v) => v + 1);
       setTerminalEntries(state.terminal);
       setIsRunning(state.isRunning);
       setParticipantCount(state.participantCount);
@@ -197,6 +212,14 @@ export default function App() {
           durationMs: 0,
         });
       }
+    });
+
+    client.on('board-change', (payload: {
+      roomId: string;
+      changes: BoardRecordsDiff;
+      imagePreviews?: BoardImagePreview[];
+    }) => {
+      if (payload.roomId === roomId && payload.changes) roomBoard.apply(payload);
     });
 
     client.on('theme-change', (payload: ThemeChangePayload) => {
@@ -269,7 +292,7 @@ export default function App() {
       client.disconnect();
       setSocket(null);
     };
-  }, [roomId]);
+  }, [roomBoard, roomId]);
 
   useEffect(() => {
     if (isEditingName) {
@@ -612,7 +635,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleToggleRoomTheme}
-            disabled={!permissions.draw}
+            disabled={!hasRoomState || !permissions.draw}
             aria-label={
               theme === 'dark'
                 ? 'Включить светлую тему для всех участников'
@@ -710,66 +733,68 @@ export default function App() {
 
       {/* Workspace */}
       <main className="min-h-0 flex-1 overflow-hidden">
-        <SplitPane
-          direction={stackedWorkspace ? 'vertical' : 'horizontal'}
-          sizePercent={workspaceSplit}
-          onChangeSize={setWorkspaceSplit}
-          resetPercent={50}
-          minPercent={22}
-          maxPercent={78}
-          dividerLabel={stackedWorkspace ? 'Изменить высоту доски и редактора' : 'Изменить ширину доски и редактора'}
-          first={
-            <Whiteboard
-              socket={socket}
-              roomId={roomId}
-              theme={theme}
-              limits={limits}
-              initialRecords={initialBoardRecords}
-              initialPreviews={initialBoardPreviews}
-              uploadToken={boardUploadGrant && boardUploadGrant.socketId === socket?.id ? boardUploadGrant.token : null}
-              initialRecordsVersion={initialBoardVersion}
-              readOnly={!permissions.draw}
-            />
-          }
-          second={
+        {hasRoomState ? (
+          <Suspense fallback={<RoomLoading />}>
             <SplitPane
-              direction="vertical"
-              sizePercent={verticalSplit}
-              onChangeSize={setVerticalSplit}
-              minPercent={30}
-              maxPercent={82}
-              dividerLabel="Изменить высоту редактора и терминала"
+              direction={stackedWorkspace ? 'vertical' : 'horizontal'}
+              sizePercent={workspaceSplit}
+              onChangeSize={setWorkspaceSplit}
+              resetPercent={50}
+              minPercent={22}
+              maxPercent={78}
+              dividerLabel={stackedWorkspace ? 'Изменить высоту доски и редактора' : 'Изменить ширину доски и редактора'}
               first={
-                <CodeEditor
+                <Whiteboard
                   socket={socket}
-                  code={code}
                   roomId={roomId}
                   theme={theme}
-                  remoteSyncVersion={remoteSyncVersion}
-                  isRunning={isRunning}
-                  readOnly={!permissions.editCode}
-                  canRun={permissions.runCode}
-                  maxSelections={limits.editorSelections}
-                  remotePeers={remotePeers}
-                  onLocalCodeChange={handleLocalCodeChange}
-                  onLocalCursorChange={handleLocalEditorCursorChange}
-                  onRunCode={handleRunCode}
-                  onStopCode={handleStopCode}
+                  limits={limits}
+                  roomBoard={roomBoard}
+                  uploadToken={boardUploadGrant && boardUploadGrant.socketId === socket?.id ? boardUploadGrant.token : null}
+                  readOnly={!permissions.draw}
                 />
               }
               second={
-                <Terminal
-                  entries={terminalEntries}
-                  isRunning={isRunning}
-                  lastResult={lastExecutionResult}
-                  limits={limits}
-                  canClear={permissions.runCode}
-                  onClear={handleClearTerminal}
+                <SplitPane
+                  direction="vertical"
+                  sizePercent={verticalSplit}
+                  onChangeSize={setVerticalSplit}
+                  minPercent={30}
+                  maxPercent={82}
+                  dividerLabel="Изменить высоту редактора и терминала"
+                  first={
+                    <CodeEditor
+                      socket={socket}
+                      code={code}
+                      roomId={roomId}
+                      theme={theme}
+                      remoteSyncVersion={remoteSyncVersion}
+                      isRunning={isRunning}
+                      readOnly={!permissions.editCode}
+                      canRun={permissions.runCode}
+                      maxSelections={limits.editorSelections}
+                      remotePeers={remotePeers}
+                      onLocalCodeChange={handleLocalCodeChange}
+                      onLocalCursorChange={handleLocalEditorCursorChange}
+                      onRunCode={handleRunCode}
+                      onStopCode={handleStopCode}
+                    />
+                  }
+                  second={
+                    <Terminal
+                      entries={terminalEntries}
+                      isRunning={isRunning}
+                      lastResult={lastExecutionResult}
+                      limits={limits}
+                      canClear={permissions.runCode}
+                      onClear={handleClearTerminal}
+                    />
+                  }
                 />
               }
             />
-          }
-        />
+          </Suspense>
+        ) : <RoomLoading />}
       </main>
     </div>
   );

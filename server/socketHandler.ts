@@ -50,6 +50,13 @@ export function attachSocketServer(
       credentials: true,
     },
     maxHttpBufferSize: PREMIUM_ROOM_LIMITS.boardUpdateBytes,
+    perMessageDeflate: {
+      threshold: 16 * 1024,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+      zlibDeflateOptions: { level: 3 },
+      concurrencyLimit: 4,
+    },
   });
 
   let activeRuns = 0;

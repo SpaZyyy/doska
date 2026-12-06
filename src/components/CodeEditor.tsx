@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import Editor, { loader, type OnMount } from '@monaco-editor/react';
-import * as monaco from 'monaco-editor';
+import * as monaco from 'monaco-editor/editor/editor.api.js';
+import 'monaco-editor/features/register.all.js';
+import 'monaco-editor/editor/browser/coreCommands.js';
+import 'monaco-editor/editor/contrib/find/browser/findController.js';
+import 'monaco-editor/languages/definitions/python/register.js';
 import editorWorker from 'monaco-editor/editor/editor.worker.js?worker';
 import { Download, FileCode2, Play, Square } from 'lucide-react';
 import {
