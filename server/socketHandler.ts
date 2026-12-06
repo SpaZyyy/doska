@@ -150,7 +150,7 @@ export function attachSocketServer(
       currentRoomId = null;
     };
 
-    socket.on('join-room', (rawPayload: unknown) => {
+    const joinRoom = (rawPayload: unknown) => {
       let rawRoomId: unknown = rawPayload;
       let preferredName: string | null | undefined;
 
@@ -196,7 +196,8 @@ export function attachSocketServer(
 
       // Notify everyone in the room of updated participant list
       broadcastUsers(rawRoomId);
-    });
+    };
+    socket.on('join-room', joinRoom);
 
     socket.on('update-user-name', (payload: unknown) => {
       if (!currentRoomId || !payload || typeof payload !== 'object') return;
@@ -485,6 +486,8 @@ export function attachSocketServer(
       boardAssets.revokeUploads(uploadToken);
       leaveCurrentRoom();
     });
+
+    if (socket.handshake.auth.roomId !== undefined) joinRoom(socket.handshake.auth);
   });
 
   const notifications: ModerationNotifications = {

@@ -4,8 +4,10 @@ export function getBoardServerUrl(): string {
   return import.meta.env.VITE_SOCKET_URL?.trim() || window.location.origin;
 }
 
-export function createRoomSocket(): Socket {
+export function createRoomSocket(getRoom: () => { roomId: string; name: string | null }): Socket {
   return io(getBoardServerUrl(), {
+    autoConnect: false,
+    auth: (send) => send(getRoom()),
     transports: ['websocket', 'polling'],
     withCredentials: true,
     reconnection: true,

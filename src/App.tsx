@@ -32,10 +32,10 @@ import {
   saveBrowserUserName,
 } from './utils/userIdentity';
 
-const whiteboardModule = import('./components/Whiteboard');
-const codeEditorModule = import('./components/CodeEditor');
-const Whiteboard = lazy(() => whiteboardModule.then(({ Whiteboard }) => ({ default: Whiteboard })));
-const CodeEditor = lazy(() => codeEditorModule.then(({ CodeEditor }) => ({ default: CodeEditor })));
+const loadWhiteboard = () => import('./components/Whiteboard');
+const loadCodeEditor = () => import('./components/CodeEditor');
+const Whiteboard = lazy(() => loadWhiteboard().then(({ Whiteboard }) => ({ default: Whiteboard })));
+const CodeEditor = lazy(() => loadCodeEditor().then(({ CodeEditor }) => ({ default: CodeEditor })));
 
 function RoomLoading() {
   return (
@@ -138,25 +138,27 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    const client = createRoomSocket();
+    const getRoom = () => ({ roomId, name: savedNameRef.current });
+    const client = createRoomSocket(getRoom);
     setSocket(client);
 
-    const join = () => {
+    let joinFallback: number | undefined;
+    const clearJoinFallback = () => window.clearTimeout(joinFallback);
+    client.on('connect', () => {
       setSelfSocketId(client.id ?? null);
-      client.emit('join-room', {
-        roomId,
-        name: savedNameRef.current,
-      });
-    };
-
-    client.on('connect', join);
+      // A server from before room entry was included in the handshake can still accept an explicit join.
+      clearJoinFallback();
+      joinFallback = window.setTimeout(() => client.emit('join-room', getRoom()), 2500);
+    });
 
     client.on('disconnect', () => {
+      clearJoinFallback();
       setBoardUploadGrant(null);
       setConnectionState('reconnecting');
     });
 
     client.on('room-error', (error: { message: string; blocked?: boolean }) => {
+      clearJoinFallback();
       setRoomError(error);
     });
 
@@ -170,6 +172,7 @@ export default function App() {
 
     client.on('room-state', (state: RoomStatePayload) => {
       if (state.roomId !== roomId) return;
+      clearJoinFallback();
       setRoomError(null);
       setConnectionState('connected');
       applyRoomPremium(state.premium === true);
@@ -288,7 +291,11 @@ export default function App() {
       setLastExecutionResult(null);
     });
 
+    client.connect();
+    void loadWhiteboard().catch(() => {});
+    void loadCodeEditor().catch(() => {});
     return () => {
+      clearJoinFallback();
       client.disconnect();
       setSocket(null);
     };

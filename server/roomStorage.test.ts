@@ -157,6 +157,21 @@ test('ordinary and premium rooms restore board content and media until their ret
   const sixDaysAgo = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000);
   await utimes(ordinarySnapshot, sixDaysAgo, sixDaysAgo);
   const after = await start();
+  const fastJoin = io(after.base, {
+    autoConnect: false,
+    transports: ['websocket'],
+    auth: { roomId: standardId, name: 'Участник' },
+  });
+  const joined = next<RoomStatePayload>(fastJoin, 'room-state');
+  fastJoin.connect();
+  try {
+    const saved = await joined;
+    assert.equal(saved.roomId, standardId);
+    assert.equal(saved.code, 'print("ordinary")');
+    assert.equal(saved.self.name, 'Участник');
+  } finally {
+    fastJoin.disconnect();
+  }
   const returning = await after.connect();
   const state = await joinRoom(returning, roomId);
   assert.equal(state.premium, true);
