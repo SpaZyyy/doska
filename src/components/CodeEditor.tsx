@@ -347,7 +347,8 @@ export function CodeEditor({
               onClick={onRunCode}
               disabled={!canRun}
               aria-label="Запустить код"
-              title="Запустить Python (Ctrl+Enter)"
+              aria-keyshortcuts="Control+Shift+F10"
+              title="Запустить Python (Ctrl+Shift+F10)"
               className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed hover:bg-emerald-500 active:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 whitespace-nowrap shrink-0"
             >
               <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />

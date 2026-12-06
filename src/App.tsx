@@ -432,10 +432,28 @@ export default function App() {
     [roomId, socket]
   );
 
+  const canRunCode = connectionState === 'connected' && !roomError && permissions.runCode;
+
   const handleRunCode = useCallback(() => {
-    if (!socket || isRunning || !permissions.runCode) return;
+    if (!socket?.connected || !canRunCode || isRunning) return;
     socket.emit('run-code', permissions.editCode ? { roomId, code: codeRef.current } : { roomId });
-  }, [isRunning, permissions.editCode, permissions.runCode, roomId, socket]);
+  }, [canRunCode, isRunning, permissions.editCode, roomId, socket]);
+
+  useEffect(() => {
+    if (!canRunCode) return;
+
+    const runKeyboardShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.key !== 'F10' ||
+          !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) handleRunCode();
+    };
+
+    window.addEventListener('keydown', runKeyboardShortcut, true);
+    return () => window.removeEventListener('keydown', runKeyboardShortcut, true);
+  }, [canRunCode, handleRunCode]);
 
   const handleStopCode = useCallback(() => {
     if (permissions.runCode) socket?.emit('stop-code', { roomId });
@@ -766,11 +784,6 @@ export default function App() {
         </div>
       </header>
 
-      {premium && (
-        <div className="shrink-0 border-b border-amber-300/20 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900 dark:bg-amber-950/35 dark:text-amber-200">
-          Премиум комната
-        </div>
-      )}
       {disabledFeatures.length > 0 && (
         <p role="status" className="shrink-0 border-b border-amber-300/20 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:bg-amber-950/35 dark:text-amber-200">
           Администратор ограничил: {disabledFeatures.join(', ')}.
@@ -819,7 +832,7 @@ export default function App() {
                       remoteSyncVersion={remoteSyncVersion}
                       isRunning={isRunning}
                       readOnly={!hasRoomState || !permissions.editCode}
-                      canRun={hasRoomState && permissions.runCode}
+                      canRun={canRunCode}
                       maxSelections={limits.editorSelections}
                       remotePeers={remotePeers}
                       onLocalCodeChange={handleLocalCodeChange}

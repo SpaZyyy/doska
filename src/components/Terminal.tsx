@@ -138,7 +138,7 @@ export function Terminal({ entries, isRunning, lastResult, limits, canClear, onC
       >
         {entries.length === 0 && !isRunning ? (
           <div className="flex h-full items-center text-xs font-sans text-slate-500 dark:text-[#687487]">
-            Нажмите «Запустить код» или Ctrl + Enter.
+            Нажмите «Запустить код» или Ctrl+Shift+F10.
           </div>
         ) : (
           <pre className="m-0 whitespace-pre-wrap break-words font-mono">
